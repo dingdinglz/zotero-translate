@@ -5,12 +5,12 @@
   const Agents = modules.AgentProviders || (typeof require === "function" ? require("./agent-providers.js") : null);
 
   class AgentsChatService {
-    constructor({ codexService, piProbeService, createPiService, opencodeProbeService, createOpenCodeService, paperRepository, getPreference, setPreference } = {}) {
+    constructor({ codexService, codexProbeService, piProbeService, createPiService, opencodeProbeService, createOpenCodeService, paperRepository, getPreference, setPreference } = {}) {
       Object.assign(this, { codexService, piProbeService, createPiService, opencodeProbeService, createOpenCodeService, paperRepository, getPreference, setPreference });
       this.piServices = new Map();
       this.opencodeServices = new Map();
       this.paperServices = new Map([["pi", this.piServices], ["opencode", this.opencodeServices]]);
-      this.probeServices = new Map([["pi", piProbeService], ["opencode", opencodeProbeService]]);
+      this.probeServices = new Map([["codex", codexProbeService], ["pi", piProbeService], ["opencode", opencodeProbeService]]);
       this.factories = new Map([["pi", createPiService], ["opencode", createOpenCodeService]]);
       this.references = new Map();
       this.listeners = new Set();
@@ -18,6 +18,14 @@
       this.releasing = new Set();
       this.closed = false;
       this.detections = new Set();
+      if (codexProbeService) this._attachCatalog("codex", codexService);
+    }
+
+    _attachCatalog(agentId, service) {
+      const probe = this.probeServices.get(agentId);
+      service.modelCatalogSource = () => probe.configurationCatalog;
+      service.configurationCatalog = service.modelCatalogSource();
+      service.refreshActionModels = (model, options) => this.refreshAgentCatalog(agentId, { model, allowMissing: options?.allowMissing });
     }
 
     _selections() {
@@ -49,7 +57,7 @@
       const reference = `${agentId}:${id}`;
       if (!pool.has(id)) {
         const service = this.factories.get(agentId)(id);
-        service.configurationCatalog = this.probeServices.get(agentId).configurationCatalog;
+        this._attachCatalog(agentId, service);
         service.subscribe(id, () => {
           if (!this.references.get(reference) && !Agents.busy(service) && service.acp.getStatus().healthy) {
             this._releasePaper(agentId, id);
@@ -119,24 +127,35 @@
 
     refreshPiCatalog(options) { return this.refreshAgentCatalog("pi", options); }
 
-    async refreshAgentCatalog(agentId, { prepare = false } = {}) {
+    async refreshAgentCatalog(agentId, options = {}) {
       const probe = this.probeServices.get(agentId);
-      if (!probe || this.detections.has(agentId) || Agents.busy(probe)) throw new Error(`${agentId} detection is already running`);
+      const lightweight = Object.hasOwn(options, "model"); // null = IDs only; no model switches
+      if (this.closed || !probe) throw new Error("Agents service is unavailable");
+      if (this.detections.has(agentId) || Agents.busy(probe)) {
+        throw Object.assign(new Error(`${agentId} detection is already running`), { code: "CATALOG_BUSY" });
+      }
       this.detections.add(agentId);
       try {
-        if (prepare) await probe.acp.prepare();
-        const result = await probe.refreshConfigurationCatalog();
+        if (!lightweight && options.prepare) await probe.acp.prepare();
+        const result = lightweight
+          ? await probe.refreshModelCatalog(options.model ?? null, { allowMissing: options.allowMissing === true })
+          : await probe.refreshConfigurationCatalog();
         if (this.closed) throw new Error("Agents service is closed");
-        for (const service of this.paperServices.get(agentId).values()) {
-          await service.initialize();
+        const services = agentId === "codex" ? [this.codexService] : this.paperServices.get(agentId).values();
+        for (const service of services) {
           service.configurationCatalog = probe.configurationCatalog;
           service.notifyDefaultConfigurationChanged();
         }
-        return result;
+        // Settings displays the Codex handshake, which stop() clears. This
+        // transient status never enters the persisted model catalog.
+        return agentId === "codex" && !lightweight ? { ...result, adapter: probe.acp.getStatus() } : result;
       }
       finally {
-        this.detections.delete(agentId);
-        if (agentId === "opencode") await probe.acp.stop();
+        try {
+          // A full preparation can fail before its probe session is created.
+          if (!lightweight && (agentId === "opencode" || agentId === "codex")) await probe.acp.stop();
+        }
+        finally { this.detections.delete(agentId); }
       }
     }
 

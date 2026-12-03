@@ -104,6 +104,51 @@
     );
   }
 
+  // Persist only displayable ACP select data, not provider metadata. A missing
+  // per-model row is deliberately different from an observed row with no effort.
+  function catalogSelectOptions(options, agentId) {
+    return Agents.normalizeConfigOptions(options, agentId)
+      .filter(option => option.id !== "mode" || agentId === "opencode")
+      .map(option => {
+        const choices = [];
+        const append = entry => {
+          if (typeof entry === "string" && entry) choices.push(entry);
+          else if (typeof entry?.value === "string" && entry.value) {
+            const name = entry.name ?? entry.label;
+            choices.push({ value: entry.value, ...(typeof name === "string" ? { name } : {}) });
+          }
+        };
+        const entries = option.options ?? option.values;
+        for (const entry of Array.isArray(entries) ? entries : []) {
+          if (typeof entry?.value !== "string" && Array.isArray(entry?.options)) entry.options.forEach(append);
+          else append(entry);
+        }
+        return { id: option.id, currentValue: typeof option.currentValue === "string" ? option.currentValue : null, options: choices };
+      });
+  }
+
+  function normalizeConfigurationCatalog(catalog, agentId) {
+    const configOptions = catalogSelectOptions(catalog.configOptions, agentId);
+    const modelOption = configOptions.find(option => option.id === "model");
+    const models = new Set((modelOption?.options || []).map(entry => typeof entry === "string" ? entry : entry.value));
+    const configOptionsByModel = Object.create(null);
+    for (const [id, options] of Object.entries(catalog.configOptionsByModel)) {
+      if (!models.has(id)) continue;
+      const row = catalogSelectOptions(options, agentId);
+      if (row.find(option => option.id === "model")?.currentValue === id) configOptionsByModel[id] = row;
+    }
+    const result = { schemaVersion: catalog.schemaVersion, adapterVersion: catalog.adapterVersion,
+      runtimeFingerprint: catalog.runtimeFingerprint, updatedAt: catalog.updatedAt, configOptions, configOptionsByModel };
+    if (agentId === "opencode") {
+      result.modelCapabilities = Object.create(null);
+      for (const model of models) {
+        const entry = Object.hasOwn(catalog.modelCapabilities || {}, model) && catalog.modelCapabilities[model];
+        result.modelCapabilities[model] = { image: entry?.image === true, pdf: entry?.pdf === true };
+      }
+    }
+    return result;
+  }
+
   class CodexChatCache {
     constructor({ rootPath, io, joinPath, now, randomID, onError, agentId = "codex" } = {}) {
       this.agentId = Agents.getProvider(agentId).id;
@@ -356,7 +401,7 @@
             "Codex 配置选项目录结构无效"
           );
         }
-        return clone(catalog);
+        return clone(normalizeConfigurationCatalog(catalog, this.agentId));
       }
       catch (error) {
         await this._backupCorrupt(this.configurationCatalogPath, error);
@@ -368,24 +413,36 @@
       }
     }
 
-    async saveConfigurationCatalog(catalog) {
+    async saveConfigurationCatalog(catalog, assertCurrent = null) {
       return this._enqueue("__configuration_catalog__", async () => {
-        const normalized = {
-          ...clone(catalog),
+        assertCurrent?.();
+        const candidate = {
+          ...catalog,
           schemaVersion: Constants.ACP_SCHEMA_VERSION,
           adapterVersion: Agents.getProvider(this.agentId).version,
           updatedAt: catalog.updatedAt || this.now()
         };
-        if (!validateConfigurationCatalog(normalized, this.agentId)) {
+        if (!validateConfigurationCatalog(candidate, this.agentId)) {
           throw new Logic.SmartTranslatorError(
             "CONFIG_CATALOG_SCHEMA",
             "拒绝保存无效的 Codex 配置选项目录"
           );
         }
+        const normalized = normalizeConfigurationCatalog(candidate, this.agentId);
         await this._ensureRoots();
-        await this.io.writeJSON(this.configurationCatalogPath, normalized, {
-          tmpPath: `${this.configurationCatalogPath}.tmp`
-        });
+        const path = this.configurationCatalogPath;
+        const options = { tmpPath: `${path}.tmp` };
+        const prior = assertCurrent && await this.io.exists(path) ? await this.io.readJSON(path) : null;
+        assertCurrent?.();
+        await this.io.writeJSON(path, normalized, options);
+        try { assertCurrent?.(); }
+        catch (error) {
+          // A path change or shutdown can race even an atomic IOUtils write.
+          // Restore the preceding file before releasing the catalog write queue.
+          if (prior) await this.io.writeJSON(path, prior, options);
+          else await this.io.remove(path, { ignoreAbsent: true });
+          throw error;
+        }
         return clone(normalized);
       });
     }
@@ -465,6 +522,7 @@
     validateChatRecord,
     emptyConfigurationCatalog,
     validateConfigurationCatalog,
+    catalogSelectOptions,
     createZoteroChatCache
   };
   if (typeof module !== "undefined" && module.exports) module.exports = modules.ChatCache;

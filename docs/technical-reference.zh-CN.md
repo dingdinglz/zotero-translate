@@ -2,7 +2,7 @@
 
 [English introduction](../README.md) · [中文介绍](../README.zh-CN.md)
 
-本文保留 Smart Paper Translator 0.1.70 正式版的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
+本文保留 Smart Paper Translator 0.1.71 本地构建的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
 
 Agents 通过 [Agent Client Protocol](https://agentclientprotocol.com/) stdio 连接本机 Codex / Pi / OpenCode，与翻译服务及其 API Key 分开配置。
 
@@ -140,7 +140,7 @@ smart-paper-translator/
 │   ├── tool-images/                 # 按论文/本地会话隔离、不会交给 ACP 的 View Image 副本
 │   ├── screenshots/                 # 按论文/本地会话隔离的 PDF 截图草稿与历史副本
 │   ├── archives/                    # 重建后保留的旧映射和旧工作区
-│   ├── configuration-catalog.json   # 最近一次显式检测得到的模型/推理选项目录
+│   ├── configuration-catalog.json   # 最近成功检测或侧栏刷新得到的模型列表及已确认的模型专用选项
 │   └── configuration-workspace/     # 不含论文的临时配置检测工作区
 ├── pi-acp/                          # 与 Codex 同结构，独立保存 Pi 数据
 └── opencode-acp/                    # 独立保存 OpenCode 历史/工作区/截图/目录；空会话检测使用系统临时目录
@@ -178,10 +178,18 @@ smart-paper-translator/
 npm run check
 sh scripts/build.sh
 shasum -a 256 -c dist/SHA256SUMS
-unzip -t dist/smart-paper-translator-0.1.70.xpi
+unzip -t dist/smart-paper-translator-0.1.71.xpi
 ```
 
 真实 npx 下载、Codex/Pi/OpenCode 模型用量测试、插件安装和 UI 冒烟测试不属于自动构建；这些操作需要分别明确授权。真实 E2E 应使用合成 PDF，不发送用户论文。
+
+## 0.1.71：在侧栏刷新模型列表
+
+- 三个 Agent 的「新建会话」和「重新加载」先用当前 Agent 已准备好的运行环境读取模型。打开论文、切换 Agent 和查看历史只读本地。刷新不发提示词，不下载适配器。检测连接与论文会话分开，设置页仍保留完整检测。
+- 不为刷新枚举所有模型的思考档位。只使用模型自己的档位；模型目录可供同 Agent 的其他论文使用，已存的论文配置和草稿不随它改写。OpenCode 媒体能力仍以本机明确报告为准。
+- 新建须先确认，刷新失败不归档；已有会话的模型消失时保留历史，待用户重选，不自动改用默认值。没有运行真实 Agent 或操作 Zotero，未验证原生 UI 或供应商实际返回的目录。
+
+- 验证：`npm run check` 通过 976 项 JavaScript 测试及静态检查，其中包含模拟 Pi 新增模型、重建、选择和首次发送的整链路回归。两次构建哈希一致，XPI 60 个条目的 CRC 与源码逐字节核对通过。`dist/smart-paper-translator-0.1.71.xpi` 的 SHA-256 为 `f72edaa967741f2c1fe6e0e29f8189e914ac06f193bd08f3541040e74000f9b7`。本轮未修改或运行 Python 工作器测试。
 
 ## 0.1.70：中文 PDF 阅读字体与设置
 

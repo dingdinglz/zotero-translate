@@ -230,6 +230,55 @@ function makeScreenshot({ id = "shot-ui-1", pageIndex = 2 } = {}) {
   };
 }
 
+test("a cancelled or failed New conversation preserves the draft and its screenshots", async () => {
+  const original = global.Zotero;
+  let attachmentID = 10, confirmed = false, rebuilds = 0;
+  global.Zotero = { Reader: { getByTabID: () => ({ itemID: attachmentID }) } };
+  const doc = new Document(), body = doc.createElement("section");
+  body.closestValues = { "item-details": { tabID: "t" } };
+  doc.defaultView.confirm = () => confirmed;
+  const ui = new CodexChatUI({ service: {
+    async rebuild(id, reason, { isCurrent }) {
+      rebuilds++;
+      assert.equal(id, 10); assert.equal(reason, "user-reset"); assert.ok(isCurrent());
+      attachmentID = 11; assert.equal(isCurrent(), false); attachmentID = 10;
+      throw new Error("刷新失败，当前显示上次列表，可重试");
+    }
+  } });
+  try {
+    ui._renderShell({ doc, body });
+    const view = ui.views.get(body); view.attachmentID = 10;
+    view.state = { status: "ready", record: { session: { localID: "old" } } };
+    const draft = ui._draftFor(10, true, "codex");
+    draft.question = "keep question"; draft.screenshots = [makeScreenshot({ id: "keep" })];
+    await ui._run(body, "reset"); assert.equal(rebuilds, 0);
+    confirmed = true; await ui._run(body, "reset"); assert.equal(rebuilds, 1);
+    assert.equal(draft.question, "keep question"); assert.equal(draft.screenshots[0].id, "keep");
+    assert.match(view.elements.notices.textContent, /可重试/u);
+  }
+  finally { ui._destroyView(body); global.Zotero = original; }
+});
+
+test("an unavailable model is shown by name and blocks sending, not drafting", async () => {
+  let sends = 0;
+  const ui = new CodexChatUI({ service: { send() { sends++; } } });
+  const doc = new Document(), body = doc.createElement("section");
+  ui._renderShell({ doc, body });
+  const view = ui.views.get(body); view.agentId = "pi"; view.attachmentID = 10;
+  const state = { status: "ready", modelUnavailable: true,
+    record: { session: { id: "sid", config: { model: "gone" } } },
+    configOptions: [{ id: "model", currentValue: "new", options: ["new"] }] };
+  view.state = state;
+  view.elements.input.value = "keep me";
+  ui._renderConfig(view, state); ui._updateComposerAvailability(view);
+  const nodes = descendants(view.elements.configuration);
+  assert.ok(nodes.some(n => n.localName === "option" && n.disabled && n.value === "gone"));
+  assert.ok(nodes.some(n => n.className === "spt-codex-config-value" && /gone/.test(n.textContent)));
+  assert.equal(view.elements.input.disabled, false); assert.equal(view.elements.send.disabled, true);
+  await ui._run(body, "send"); assert.equal(sends, 0); assert.equal(view.elements.input.value, "keep me");
+  ui._destroyView(body);
+});
+
 test("Reader attachment resolution uses only the owning item-details tab ID", () => {
   const details = { tabID: "reader-tab-7", dataset: { tabId: "wrong-fallback" } };
   const body = { closest: (selector) => selector === "item-details" ? details : null };

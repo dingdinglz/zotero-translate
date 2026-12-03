@@ -1849,7 +1849,7 @@
       const toolbarActions = doc.createElement("div");
       toolbarActions.className = "spt-codex-toolbar-actions";
       const reload = makeButton(doc, "重新加载", () => this._run(body, "reload"), "spt-codex-button-subtle");
-      reload.title = "从当前 Agent 重新同步当前论文的对话";
+      reload.title = "刷新当前 Agent 的模型列表；已有会话也会重新同步对话";
       const workspace = makeButton(doc, "工作区", () => this._run(body, "workspace"), "spt-codex-button-subtle");
       workspace.title = "在 Finder 中显示当前论文的 Agent 工作区";
       const copyLog = makeButton(doc, "复制日志", () => this._run(body, "copy-log"), "spt-codex-button-subtle");
@@ -2206,7 +2206,7 @@
         view.elements.input.value || "";
       const screenshots = this._draftFor(view.attachmentID, false, view.agentId)?.screenshots || [];
       view.elements.input.disabled = Boolean(blocked);
-      view.elements.send.disabled = Boolean(blocked || (!question.trim() && !screenshots.length));
+      view.elements.send.disabled = Boolean(blocked || state?.modelUnavailable || (!question.trim() && !screenshots.length));
       if (view.elements.screenshot) {
         view.elements.screenshot.disabled = Boolean(
           blocked || view.screenshotPending || !this._canRequestScreenshot(view)
@@ -2308,9 +2308,12 @@
       const service = this._agentService(attachmentID, agentId);
       const serial = view.requestSerial;
       const current = () => this.views.get(body) === view && view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const localID = view.state?.record?.session?.localID;
+      const isCurrent = () => current() && resolveReaderAttachmentID(body) === attachmentID && view.state?.record?.session?.localID === localID;
       let pendingDraft = null;
       try {
         if (action === "send") {
+          if (view.state?.modelUnavailable) return;
           const draft = this._draftFor(attachmentID, true, agentId);
           draft.question = view.elements.input.value;
           const question = draft.question.trim();
@@ -2347,7 +2350,7 @@
             this._updateComposerAvailability(view);
           }
         }
-        else if (action === "reload") await service.reload(attachmentID);
+        else if (action === "reload" && isCurrent()) await service.reload(attachmentID, { isCurrent });
         else if (action === "cancel") await service.cancel(attachmentID);
         else if (action === "workspace") await service.openWorkspace(attachmentID);
         else if (action === "copy-log") {
@@ -2361,12 +2364,12 @@
             view.elements.copyLog.textContent = `已复制 ${report.eventCount} 条`;
           }
         }
-        else if (action === "reset") {
+        else if ((action === "reset" || action === "source-changed") && isCurrent()) {
           const confirmed = body.ownerDocument.defaultView.confirm(
-            "新建会话会归档当前映射和旧工作区，并删除旧会话的工具图片与 PDF 截图副本；不会删除 Agent 远端会话。继续吗？"
+            "先刷新模型列表。刷新成功后，将归档当前对话和旧工作区，删除旧会话的工具图片与 PDF 截图副本；不会删除 Agent 远端会话。继续吗？"
           );
-          if (confirmed) {
-            await service.rebuild(attachmentID);
+          if (confirmed && isCurrent()) {
+            await service.rebuild(attachmentID, action === "reset" ? "user-reset" : action, { isCurrent });
             const draft = this._draftFor(attachmentID, false, agentId);
             if (draft) draft.screenshots = [];
             this._syncDraftViews(attachmentID, agentId);
@@ -2397,7 +2400,7 @@
           current.screenshots = restoredScreenshots;
           this._syncDraftViews(attachmentID, agentId);
         }
-        if (current()) view.elements.notices.textContent = error.message || "操作失败";
+        if (current() && (!error.message || view.state?.error !== error.message)) view.elements.notices.textContent = error.message || "操作失败";
       }
     }
 
@@ -2452,7 +2455,9 @@
       if (!state.configOptions.length) {
         const unavailable = doc.createElement("p");
         unavailable.className = "spt-codex-config-hint";
-        unavailable.textContent = "请先在插件设置中准备或重新检测 ACP，以读取可选模型。";
+        unavailable.textContent = state.adapter?.preparedVersion
+          ? "点击「重新加载」读取当前 Agent 的模型列表，无需重新准备适配器。"
+          : "请先在插件设置中准备或检测当前 Agent。";
         container.append(unavailable);
         return;
       }
@@ -2490,7 +2495,16 @@
           choice.textContent = entry.name || entry.label || entry.value;
           select.append(choice);
         }
-        select.value = state.record.session.config[recordKey] || option.currentValue || "";
+        const selectedValue = state.record.session.config[recordKey] || option.currentValue || "";
+        if (id === "model" && state.modelUnavailable && !values.some(entry => entry.value === selectedValue)) {
+          const missing = doc.createElement("option");
+          missing.value = selectedValue;
+          missing.textContent = `${selectedValue}（不可用，请重选）`;
+          missing.disabled = true;
+          select.append(missing);
+          values.push({ value: selectedValue, name: missing.textContent });
+        }
+        select.value = selectedValue;
         select.disabled = ["connecting", "generating", "cancelling", "waiting-approval"]
           .includes(state.status);
         // A closed native select cannot wrap its selected label. Keep the
@@ -2508,7 +2522,13 @@
           select.disabled = true;
           syncPicker();
           try {
-            await service.setSessionConfig(attachmentID, id, select.value);
+            if (id === "model") {
+              const localID = state.record.session.localID;
+              const isCurrent = () => current() && this.views.get(view.body) === view &&
+                resolveReaderAttachmentID(view.body) === attachmentID && view.state?.record?.session?.localID === localID;
+              await service.setSessionConfig(attachmentID, id, select.value, { isCurrent });
+            }
+            else await service.setSessionConfig(attachmentID, id, select.value);
           }
           catch (error) {
             select.value = previous;
@@ -2550,10 +2570,8 @@
               if (current()) container.textContent = error.message;
             });
           }),
-          makeButton(doc, "为新 PDF 新建会话", async () => {
-            if (doc.defaultView.confirm("归档旧映射、删除旧会话工具图片副本，并为新 PDF 建立会话？")) {
-              await service.rebuild(attachmentID, "source-changed");
-            }
+          makeButton(doc, "为新 PDF 新建会话", () => {
+            if (current()) return this._run(view.body, "source-changed");
           }, "spt-codex-danger-button")
         );
         container.append(notice);
@@ -2894,6 +2912,7 @@
       if (state.status === "generating") setLocalizedText(view.elements.status, "smart-paper-translator-agents-generating", `${label} 正在生成…`, { agent: label });
       view.elements.stop.hidden = state.status !== "generating" && !waiting;
       view.elements.reset.disabled = busy || waiting;
+      if (view.elements.reload) view.elements.reload.disabled = busy || waiting;
       if (view.elements.copyLog) {
         const eventCount = Number(state.diagnosticEventCount) || 0;
         view.elements.copyLog.hidden = !state.developerMode;

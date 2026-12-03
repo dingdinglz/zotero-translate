@@ -12,7 +12,7 @@ function harness() {
   const makeService = () => {
     const service = {
       states: new Map(), configurationCatalog: {}, listeners: [], released: 0, stopped: 0,
-      acp: { getStatus: () => ({ healthy: true }), prepare: async () => {} },
+      acp: { getStatus: () => ({ healthy: true }), prepare: async () => {}, stop: async () => {} },
       subscribe(_id, listener) { this.listeners.push(listener); },
       async initialize() {},
       async releaseIdle() { this.released++; },
@@ -22,21 +22,21 @@ function harness() {
     };
     services.push(service); return service;
   };
-  const codex = makeService(), probe = makeService();
+  const codex = makeService(), probe = makeService(), codexProbe = makeService(), openProbe = makeService();
   const router = new AgentsChatService({
-    codexService: codex, piProbeService: probe, createPiService: makeService,
-    opencodeProbeService: probe, createOpenCodeService: makeService,
+    codexService: codex, codexProbeService: codexProbe, piProbeService: probe, createPiService: makeService,
+    opencodeProbeService: openProbe, createOpenCodeService: makeService,
     paperRepository: { async get(id) { return { paper: { storageKey: papers.get(id), attachmentID: id } }; } },
     getPreference: key => prefs.get(key), setPreference: (key, value) => prefs.set(key, value)
   });
-  return { router, codex, probe, services, prefs };
+  return { router, codex, probe, codexProbe, openProbe, services, prefs };
 }
 
 test("Agent choice defaults to Codex and switching only changes local per-paper preference", async () => {
   const h = harness();
   assert.equal(await h.router.getActiveAgent(10), "codex");
   await h.router.setActiveAgent(10, "pi");
-  assert.equal(h.services.length, 2, "switching must not allocate a Pi connection");
+  assert.equal(h.services.length, 4, "switching must not allocate a Pi connection");
   assert.equal(await h.router.getActiveAgent(10), "pi");
   assert.equal(await h.router.getActiveAgent(11), "codex");
   await h.router.setActiveAgent(10, "codex");
@@ -109,7 +109,7 @@ test("Pi thinking normalization is idempotent and never exposes Pi mode as permi
 test("OpenCode selection, connection references and paper pools are independent from Pi", async () => {
   const h = harness();
   await h.router.setActiveAgent(10, "opencode");
-  assert.equal(h.services.length, 2, "switching only reads local history");
+  assert.equal(h.services.length, 4, "switching only reads local history");
   const open = h.router.forAgent("opencode", 10), pi = h.router.forAgent("pi", 10);
   const otherPaper = h.router.forAgent("opencode", 11);
   assert.notEqual(open, pi); assert.notEqual(open, otherPaper);
@@ -122,6 +122,39 @@ test("OpenCode selection, connection references and paper pools are independent 
   await assert.rejects(h.router.setActiveAgent(10, "pi"), /Wait/u);
   await h.router.shutdown();
 });
+
+for (const [id, probeKey] of [["codex", "codexProbe"], ["pi", "probe"], ["opencode", "openProbe"]]) {
+  test(`${id} sidebar refresh publishes only its catalog, never prepares or probes a paper connection`, async () => {
+    const h = harness();
+    const probe = h[probeKey];
+    const calls = [];
+    probe.acp.prepare = () => assert.fail("sidebar may not download or prepare");
+    probe.refreshModelCatalog = async model => {
+      calls.push(model);
+      probe.configurationCatalog = { modelList: ["A", "B"] };
+      return probe.configurationCatalog;
+    };
+    const a = h.router.forAgent(id, 10), b = h.router.forAgent(id, 11);
+    const other = h.router.forAgent(id === "pi" ? "opencode" : "pi", 11);
+    const otherCatalog = other.configurationCatalog;
+    const state = { config: { model: "A", effort: "low" }, draft: "unrelated" };
+    b.states.set("paperB", state);
+    assert.deepEqual(calls, []);
+    await a.refreshActionModels();
+    assert.equal(b.configurationCatalog, probe.configurationCatalog);
+    assert.equal(h.router.forAgent(id, 12).configurationCatalog, probe.configurationCatalog);
+    await a.refreshActionModels("B");
+    assert.deepEqual(calls, [null, "B"]);
+    assert.equal(other.configurationCatalog, otherCatalog);
+    assert.deepEqual(b.states.get("paperB"), state);
+    probe.refreshModelCatalog = async () => { throw new Error("cannot read models"); };
+    const previous = b.configurationCatalog;
+    await assert.rejects(a.refreshActionModels(), /cannot read models/);
+    assert.equal(b.configurationCatalog, previous);
+    await h.router.shutdown();
+    await assert.rejects(a.refreshActionModels(), /unavailable/);
+  });
+}
 
 test("OpenCode effort and dynamic mode keep their distinct native semantics", () => {
   const normalized = Agents.normalizeConfigOptions([{ id: "model" }, { id: "effort" }, { id: "mode" }, { id: "unsafe" }], "opencode");

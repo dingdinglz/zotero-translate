@@ -1728,6 +1728,34 @@ function piACP() {
   return acp;
 }
 
+test("Pi sidebar → router → offline probe: add a model, rebuild, select and send the first turn", async () => {
+  const { AgentsChatService } = require("../plugin/content/agents-chat.js");
+  const io = new MemoryIO();
+  const paper = makeHarness({ agentId: "pi", io, acp: piACP() });
+  const probe = makeHarness({ agentId: "pi", io, acp: piACP() });
+  const router = new AgentsChatService({ codexService: makeHarness().service, piProbeService: probe.service,
+    createPiService: () => paper.service });
+  router.retain("pi", 10);
+  try {
+    const service = router.forAgent("pi", 10);
+    assert.equal((await service.load(10)).configOptions.length, 0);
+    assert.equal(probe.acp.requests.length, 0);
+    await service.reload(10);
+    const value = "provider/new-model";
+    for (const acp of [probe.acp, paper.acp]) acp.newSessionResult.configOptions[0].options.push({ value });
+    const fresh = await service.rebuild(10);
+    assert.ok(fresh.configOptions.find(o => o.id === "model").options.some(o => o.value === value));
+    assert.equal(fresh.record.session.id, null);
+    await service.setSessionConfig(10, "model", value);
+    assert.equal(paper.acp.requests.length, 0);
+    assert.deepEqual(probe.acp.requests.map(r => r.method), ["session/new", "session/new", "session/new", "session/set_config_option"]);
+    const result = await service.send(10, "first synthetic question");
+    assert.equal(result.record.session.config.model, value);
+    assert.equal(paper.acp.requests.filter(r => r.method === "session/prompt").length, 1);
+  }
+  finally { await router.shutdown(); }
+});
+
 test("Pi probe is isolated, uses thought_level, sends no prompt and closes only its process", async () => {
   const h = makeHarness({ acp: piACP(), agentId: "pi" });
   const catalog = await h.service.refreshConfigurationCatalog();
@@ -1984,6 +2012,25 @@ test("OpenCode text-only models retain screenshots before any prompt and receive
   assert.ok(fileSystem.textWrites.some(entry => entry.path.endsWith("/source.txt")));
 });
 
+test("OpenCode capability revocation during the sending checkpoint never submits the drafted image", async () => {
+  const { service, cache, acp } = openCodeHarness();
+  await service.refreshConfigurationCatalog();
+  service.refreshActionModels = async () => {};
+  await service.setSessionConfig(10, "model", "local/vision");
+  const [shot] = await service.saveScreenshotDrafts(10, [screenshotCapture()]);
+  const save = cache.save.bind(cache);
+  cache.save = async (paper, record) => {
+    await save(paper, record);
+    if (record.sync.state === "sending") service.configurationCatalog.modelCapabilities["local/vision"].image = false;
+  };
+  await assert.rejects(service.send(10, "keep private", { screenshots: [shot] }), { code: "MODEL_IMAGE_UNSUPPORTED" });
+  const retained = await service.load(10);
+  assert.equal(retained.record.draft.screenshots[0].id, shot.id);
+  assert.equal(retained.record.transcript.length, 0);
+  assert.equal(acp.requests.some(entry => entry.method === "session/prompt"), false);
+  await service.shutdown();
+});
+
 test("OpenCode replay removes synthetic source and image resources while restoring saved screenshot cards", async () => {
   const { service, acp } = openCodeHarness();
   await service.refreshConfigurationCatalog();
@@ -2046,3 +2093,258 @@ test("OpenCode permission choices, stop, and missing sessions preserve agent bou
   await service.shutdown();
   assert.equal(acp.shutdownCalled, true);
 });
+
+function actionCatalog(service, options, byModel = {}) {
+  service.configurationCatalog = {
+    schemaVersion: 1, adapterVersion: service.provider.version,
+    runtimeFingerprint: service._runtimeFingerprint(), updatedAt: service.now(),
+    configOptions: options, configOptionsByModel: byModel
+  };
+}
+
+function actionGate() {
+  let resolve, reject;
+  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
+}
+
+for (const action of ["reload", "rebuild"]) {
+  test(`${action}: failed offline refresh is exclusive and preserves thread, screenshot and last options`, async () => {
+    const { service, acp, io } = makeHarness();
+    await service.send(10, "saved turn");
+    const [shot] = await service.saveScreenshotDrafts(10, [screenshotCapture()]);
+    const before = await service.load(10);
+    const requests = acp.requests.length;
+    const gate = actionGate(), started = actionGate();
+    service.refreshActionModels = model => { assert.equal(model, null); started.resolve(); return gate.promise; };
+    const pending = service[action](10);
+    await started.promise;
+    assert.equal((await service.load(10)).status, "connecting");
+    for (const command of [() => service.send(10, "double"), () => service.setAccessMode(10, "agent"),
+      () => service.setSessionConfig(10, "model", "gpt-5.6-codex"), () => service.reload(10), () => service.rebuild(10)]) {
+      await assert.rejects(command(), { code: "TURN_ACTIVE" });
+    }
+    gate.reject(new Error("probe failed"));
+    if (action === "rebuild") await assert.rejects(pending, /刷新失败，当前显示上次列表，可重试/u);
+    else assert.equal((await pending).error, "刷新失败，当前显示上次列表，可重试");
+    const after = await service.load(10);
+    assert.equal(after.error, "刷新失败，当前显示上次列表，可重试");
+    assert.deepEqual(after.record, before.record);
+    assert.deepEqual(after.configOptions, before.configOptions);
+    assert.equal(io.files.has(shot.localURI.slice(7)), true);
+    assert.equal(acp.requests.length, requests);
+    service.refreshActionModels = async () => {};
+    if (action === "rebuild") assert.ok((await service.rebuild(10)).archivePath);
+    else assert.equal((await service.reload(10)).status, "ready");
+    await service.shutdown();
+  });
+
+  test(`${action}: a stale origin after refresh cannot load/stop/archive the paper`, async () => {
+    const { service, acp } = openCodeHarness();
+    const before = await service.send(10, "keep this thread");
+    const requests = acp.requests.length;
+    let current = true;
+    service.refreshActionModels = async () => { current = false; };
+    const guard = { isCurrent: () => current };
+    if (action === "reload") await service.reload(10, guard);
+    else await assert.rejects(service.rebuild(10, "source-changed", guard), { code: "ACTION_STALE" });
+    assert.equal(acp.requests.length, requests);
+    assert.equal(acp.stopCalled, undefined);
+    assert.deepEqual((await service.load(10)).record, before.record);
+    await service.shutdown();
+  });
+}
+
+test("empty sidebar refresh: removed default never sends; explicit selection probes only the target's real effort", async () => {
+  const { service, acp, paper, cache } = makeHarness({ preferenceOverrides: {
+    [Constants.PREFS.codexDefaultModel]: "gone", [Constants.PREFS.codexDefaultReasoningEffort]: "medium"
+  } });
+  const calls = [];
+  service.refreshActionModels = async (model, { allowMissing = false } = {}) => {
+    calls.push([model, allowMissing]);
+    if (model === "gone" && !allowMissing) throw Error("target missing");
+    actionCatalog(service, multiModelOptions(), { "model-a": multiModelOptions(),
+      ...(model === "model-b" ? { [model]: multiModelOptions(model) } : {}) });
+  };
+  const empty = await service.reload(10);
+  assert.equal(empty.status, "idle");
+  assert.equal(empty.modelUnavailable, true);
+  assert.match(empty.error, /重新选择模型/u);
+  await assert.rejects(service.send(10, "not yet"), { code: "CONFIG_UNAVAILABLE" });
+  assert.equal(acp.started, undefined);
+  await service.setSessionConfig(10, "model", "model-b");
+  const selected = await service.load(10);
+  assert.equal(selected.modelUnavailable, false);
+  assert.equal(selected.record.session.config.reasoningEffort, "low");
+  assert.equal((await cache.load(paper)).session.config.model, "model-b");
+  await service.setSessionConfig(10, "model", "model-a");
+  assert.deepEqual(calls, [["gone", true], ["model-b", false]]);
+  assert.equal(acp.requests.length, 0);
+  await service.shutdown();
+});
+
+test("targeted model lookup never publishes or saves on failure, absent details or a stale originating view", async () => {
+  const { service, paper, cache } = makeHarness();
+  const original = (await service.load(10)).record.session.config;
+  actionCatalog(service, multiModelOptions());
+  for (const failure of ["reject", "no-details", "stale"]) {
+    const gate = actionGate(), started = actionGate();
+    let current = true;
+    service.refreshActionModels = async model => {
+      assert.equal(model, "model-b"); started.resolve(); await gate.promise;
+      if (failure === "reject") throw Error("not detected");
+      if (failure === "stale") { actionCatalog(service, multiModelOptions(), { [model]: multiModelOptions(model) }); current = false; }
+    };
+    const pending = service.setSessionConfig(10, "model", "model-b", { isCurrent: () => current });
+    await started.promise;
+    assert.deepEqual((await service.load(10)).record.session.config, original);
+    await assert.rejects(service.rebuild(10), { code: "TURN_ACTIVE" });
+    gate.resolve();
+    await assert.rejects(pending, { code: failure === "stale" ? "ACTION_STALE" : "MODEL_REFRESH_FAILED" });
+    assert.deepEqual((await cache.load(paper)).session.config, original);
+    assert.deepEqual((await service.load(10)).record.session.config, original);
+  }
+  await service.shutdown();
+});
+
+test("reconnect: a removed saved model stays visible as unavailable; replacement does not replay the old effort or change access/history", async () => {
+  const { service, acp } = makeHarness();
+  acp.newSessionResult = { sessionId: acp.sessionID, configOptions: multiModelOptions() };
+  const initial = await service.send(10, "keep history");
+  const [shot] = await service.saveScreenshotDrafts(10, [screenshotCapture()]);
+  const remaining = multiModelOptions("model-b");
+  remaining[1].options = [{ value: "model-b" }];
+  service.refreshActionModels = async () => { actionCatalog(service, remaining); };
+  acp.loadResult = { configOptions: multiModelOptions() };
+  acp.loadResult.configOptions[1].options = [{ value: "model-a" }]; // stale, disjoint from the refreshed catalog
+  const blocked = await service.reload(10);
+  assert.deepEqual(blocked.configOptions.find(o => o.id === "model").options, [{ value: "model-b" }]);
+  assert.equal(blocked.configOptions.some(o => o.id === "reasoning_effort"), false);
+  assert.equal(blocked.modelUnavailable, true);
+  assert.equal(blocked.record.session.config.model, "model-a");
+  assert.deepEqual(blocked.record.transcript, initial.record.transcript);
+  await assert.rejects(service.send(10, "blocked", { screenshots: [shot] }), { code: "CONFIG_UNAVAILABLE" });
+  acp.setConfigHook = params => { assert.deepEqual([params.configId, params.value], ["model", "model-b"]); return { configOptions: remaining }; };
+  const changed = await service.setSessionConfig(10, "model", "model-b");
+  assert.equal(changed.modelUnavailable, false);
+  assert.equal(changed.record.session.config.mode, "agent");
+  assert.equal(changed.record.session.config.reasoningEffort, "low");
+  assert.deepEqual(changed.record.transcript, initial.record.transcript);
+  assert.equal(changed.record.draft.screenshots[0].id, shot.id);
+  assert.equal(acp.requests.filter(r => r.method === "session/prompt").length, 1);
+  await service.shutdown();
+});
+
+test("unprepared sidebar refresh keeps an actionable settings hint but not raw adapter diagnostics", async () => {
+  for (const h of [makeHarness(), makeHarness({ acp: piACP(), agentId: "pi" }), openCodeHarness()]) {
+    h.service.refreshActionModels = async () => { throw Object.assign(Error("private command line and provider token"), { code: "ACP_NOT_PREPARED" }); };
+    const before = await h.service.load(10);
+    const after = await h.service.reload(10);
+    assert.equal(after.status, before.status);
+    assert.deepEqual(after.record, before.record);
+    assert.match(after.error, /刷新失败，当前显示上次列表，可重试。请先在设置中/u);
+    assert.doesNotMatch(after.error, /private|token/u);
+    await assert.rejects(h.service.rebuild(10), { code: "ACP_NOT_PREPARED" });
+    assert.equal(h.acp.requests.length, 0);
+    await h.service.shutdown();
+  }
+});
+
+for (const action of ["rebuild", "select"]) {
+  test(`shutdown drains ${action} after its disk commit but before publishing the new state`, async () => {
+    const { service, cache, paper } = makeHarness();
+    if (action === "rebuild") await service.send(10, "old thread");
+    else await service.load(10);
+    service.refreshActionModels = async () => {};
+    actionCatalog(service, multiModelOptions(), { "model-b": multiModelOptions("model-b") });
+    const committed = actionGate(), publish = actionGate();
+    const method = action === "rebuild" ? "archiveAndReset" : "save";
+    const commit = cache[method].bind(cache);
+    cache[method] = async (...args) => {
+      const result = await commit(...args);
+      cache[method] = commit;
+      committed.resolve();
+      await publish.promise;
+      return result;
+    };
+    const operation = action === "rebuild" ? service.rebuild(10) : service.setSessionConfig(10, "model", "model-b");
+    await committed.promise;
+    const expected = await cache.load(paper);
+    const shutdown = service.shutdown();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await cache.load(paper), expected, "final save cannot resurrect the old mirror");
+    publish.resolve();
+    await Promise.all([shutdown, operation]);
+    assert.deepEqual(await cache.load(paper), expected);
+  });
+}
+
+test("a replay whose mirror save fails never publishes replacement history or drops screenshot drafts", async () => {
+  const { service, cache } = makeHarness();
+  await service.send(10, "keep this history");
+  await service.saveScreenshotDrafts(10, [screenshotCapture()]);
+  service.refreshActionModels = async () => {};
+  const before = await service.load(10);
+  const save = cache.save.bind(cache);
+  cache.save = async () => { throw Error("disk unavailable"); };
+  const after = await service.reload(10);
+  assert.match(after.error, /disk unavailable/u);
+  assert.deepEqual(after.record, before.record);
+  cache.save = save;
+  await service.shutdown();
+});
+
+test("shared refresh while saving a provisional question blocks session/prompt without consuming screenshots", async () => {
+  const { service, acp, cache } = makeHarness();
+  const before = await service.send(10, "old turn");
+  const [shot] = await service.saveScreenshotDrafts(10, [screenshotCapture()]);
+  service.refreshActionModels = async () => {};
+  const save = cache.save.bind(cache);
+  cache.save = async (...args) => {
+    await save(...args);
+    if (args[1].sync.state === "sending") actionCatalog(service, multiModelOptions());
+  };
+  await assert.rejects(service.send(10, "new turn", { screenshots: [shot] }), { code: "CONFIG_UNAVAILABLE" });
+  const after = await service.load(10);
+  assert.equal(after.modelUnavailable, true);
+  assert.deepEqual(after.record.transcript, before.record.transcript);
+  assert.equal(after.record.draft.screenshots[0].id, shot.id);
+  assert.equal(acp.requests.filter(call => call.method === "session/prompt").length, 1);
+  await service.shutdown();
+});
+
+for (const origin of ["paper", "default", "rebuild"]) {
+  test(`${origin}: refreshing an empty sidebar retains the effective non-initial model's effort choices`, async () => {
+    const { service, acp, prefs } = makeHarness({ preferenceOverrides: {
+      [Constants.PREFS.codexDefaultModel]: origin === "paper" ? "model-a" : "model-b"
+    } });
+    await service.load(10);
+    actionCatalog(service, multiModelOptions(), { "model-a": multiModelOptions(), "model-b": multiModelOptions("model-b") });
+    if (origin === "paper") {
+      await service.setSessionConfig(10, "model", "model-b");
+      await service.setSessionConfig(10, "reasoning_effort", "minimal");
+    }
+    if (origin === "rebuild") await service.setSessionConfig(10, "model", "model-a");
+    const calls = [];
+    service.refreshActionModels = async (model, options) => {
+      calls.push([model, options]);
+      actionCatalog(service, multiModelOptions(), { "model-a": multiModelOptions(),
+        ...(model === "model-b" ? { [model]: multiModelOptions(model) } : {}) });
+    };
+    const result = origin === "rebuild" ? await service.rebuild(10) : await service.reload(10);
+    assert.deepEqual(calls, [["model-b", { allowMissing: true }]]);
+    assert.equal(result.configOptions.find(option => option.id === "model").currentValue, "model-b");
+    const effort = result.configOptions.find(option => option.id === "reasoning_effort");
+    assert.deepEqual(effort.options.map(entry => entry.value), ["low", "minimal"]);
+    assert.equal(effort.currentValue, origin === "paper" ? "minimal" : "low");
+    if (origin === "rebuild") {
+      prefs.set(Constants.PREFS.codexDefaultModel, "gone");
+      const missing = await service.rebuild(10);
+      assert.deepEqual(calls.at(-1), ["gone", { allowMissing: true }]);
+      assert.equal(missing.modelUnavailable, true);
+      assert.deepEqual(missing.configOptions.find(o => o.id === "model").options.map(o => o.value), ["model-a", "model-b"]);
+    }
+    assert.equal(acp.requests.length, 0);
+    await service.shutdown();
+  });
+}

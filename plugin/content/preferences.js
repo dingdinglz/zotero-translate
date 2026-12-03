@@ -471,24 +471,19 @@
       if (savedValue && !values.some((entry) => entry.value === savedValue)) {
         const missing = this.doc.createElement("option");
         missing.value = savedValue;
-        missing.textContent = `${savedValue}（已不可用）`;
+        missing.textContent = `${savedValue}（${option ? "已不可用" : "尚未确认"}）`;
         select.append(missing);
       }
       select.value = savedValue || "";
       this._setControlDisabled(select, !values.length);
     },
 
-    _catalogOptionsForModel(model) {
-      const byModel = this.codexCatalog.configOptionsByModel || {};
-      if (
-        model &&
-        Object.prototype.hasOwnProperty.call(byModel, model) &&
-        Array.isArray(byModel[model]) &&
-        byModel[model].length
-      ) {
-        return byModel[model];
-      }
-      return this.codexCatalog.configOptions || [];
+    _catalogOptionsForModel(catalog, model) {
+      const byModel = catalog?.configOptionsByModel || {};
+      if (model && Object.hasOwn(byModel, model)) return byModel[model];
+      const base = catalog?.configOptions || [];
+      // A quick refresh knows the probe model's effort, not every model's.
+      return !model || model === base.find(entry => entry.id === "model")?.currentValue ? base : [];
     },
 
     _updateCodexReasoningOptions(resetInvalid = false) {
@@ -498,14 +493,14 @@
         (entry) => entry.id === "model"
       );
       const model = modelSelect.value || baseModel?.currentValue || "";
-      const reasoning = this._catalogOptionsForModel(model).find(
+      const reasoning = this._catalogOptionsForModel(this.codexCatalog, model).find(
         (entry) => entry.id === "reasoning_effort"
       );
       const values = (reasoning?.options || []).map((entry) =>
         typeof entry === "string" ? entry : entry?.value
       ).filter(Boolean);
       let savedValue = reasoningSelect.value;
-      if (resetInvalid && savedValue && !values.includes(savedValue)) {
+      if (resetInvalid && reasoning && savedValue && !values.includes(savedValue)) {
         savedValue = "";
         this._setBoundValue("spt-codex-default-reasoning", "");
       }
@@ -613,11 +608,11 @@
 
     renderPiReasoning(resetInvalid = false) {
       const model = this.doc.getElementById("spt-pi-default-model").value;
-      const options = this.piCatalog?.configOptionsByModel?.[model] || this.piCatalog?.configOptions || [];
+      const options = this._catalogOptionsForModel(this.piCatalog, model);
       const reasoning = options.find(entry => entry.id === "reasoning_effort");
       const values = (reasoning?.options || []).map(entry => typeof entry === "string" ? entry : entry?.value);
       let saved = this.doc.getElementById("spt-pi-default-reasoning").value;
-      if (resetInvalid && saved && !values.includes(saved)) {
+      if (resetInvalid && reasoning && saved && !values.includes(saved)) {
         saved = "";
         this._setBoundValue("spt-pi-default-reasoning", "");
       }
@@ -676,11 +671,11 @@
 
     renderOpenCodeReasoning(resetInvalid = false) {
       const model = this.doc.getElementById("spt-opencode-default-model").value;
-      const options = this.opencodeCatalog?.configOptionsByModel?.[model] || this.opencodeCatalog?.configOptions || [];
+      const options = this._catalogOptionsForModel(this.opencodeCatalog, model);
       const reasoning = options.find(entry => entry.id === "reasoning_effort");
       const values = (reasoning?.options || []).map(entry => typeof entry === "string" ? entry : entry?.value);
       let saved = this.doc.getElementById("spt-opencode-default-reasoning").value;
-      if (resetInvalid && saved && !values.includes(saved)) {
+      if (resetInvalid && reasoning && saved && !values.includes(saved)) {
         saved = "";
         this._setBoundValue("spt-opencode-default-reasoning", "");
       }

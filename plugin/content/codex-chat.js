@@ -27,6 +27,8 @@
     "tool_call_update",
     "plan"
   ]);
+  const MODEL_REFRESH_FAILED = "刷新失败，当前显示上次列表，可重试";
+  const MODEL_UNAVAILABLE = "已选模型已不可用，请重新选择模型后再发送";
   const DIAGNOSTIC_SECRET_KEY = /(?:api[_-]?key|authorization|credential|password|secret|token)/iu;
 
   class CodexChatError extends Error {
@@ -866,11 +868,7 @@
     return (configOptions || []).find((option) => option?.id === id) || null;
   }
 
-  function catalogConfigOptions(configOptions, includeMode = false) {
-    return clone((configOptions || []).filter((option) =>
-      option && ["model", "reasoning_effort", ...(includeMode ? ["mode"] : [])].includes(option.id)
-    ));
-  }
+  const ChatCache = modules.ChatCache || (typeof require === "function" ? require("./chat-cache.js") : null);
 
   function emptyConfigurationCatalog() {
     return {
@@ -976,6 +974,7 @@
       this.log = log || (() => {});
       this.states = new Map();
       this.loadingStates = new Map();
+      this.actionTasks = new Set();
       this.sessionStates = new Map();
       this.listeners = new Map();
       this.configurationCatalog = emptyConfigurationCatalog();
@@ -1016,7 +1015,7 @@
     async initialize() {
       if (this.initializing) return this.initializing;
       this.initializing = (async () => {
-        this.configurationCatalog = await this.cache.loadConfigurationCatalog();
+        this.configurationCatalog = this.modelCatalogSource ? this.modelCatalogSource() : await this.cache.loadConfigurationCatalog();
         return this.getConfigurationCatalog();
       })().catch((error) => {
         this.initializing = null;
@@ -1028,18 +1027,27 @@
     _catalogOptionsForModel(model) {
       if (!this._catalogIsCurrent()) return [];
       const byModel = this.configurationCatalog.configOptionsByModel || {};
-      if (
-        model &&
-        Object.prototype.hasOwnProperty.call(byModel, model) &&
-        byModel[model]?.length
-      ) {
-        return clone(byModel[model]);
+      const base = this.configurationCatalog.configOptions;
+      const selector = getConfigOption(base, "model");
+      const row = model && Object.hasOwn(byModel, model) && byModel[model];
+      if (row && getConfigOption(row, "model")?.currentValue === model) {
+        // session/new is the authoritative model list. A switch need only
+        // confirm the selected model and its own options, not repeat that list.
+        return clone(row.map(option => option.id === "model" ? { ...selector, currentValue: model } : option));
       }
-      return clone(this.configurationCatalog.configOptions);
+      if (model && model === selector?.currentValue && configValues(selector).includes(model)) return clone(base);
+      return selector ? [clone(selector)] : [];
     }
 
     _effectiveConfigurationOptions(state) {
-      if (state.configOptions.length) return clone(state.configOptions);
+      if (state.configOptions.length) {
+        const liveModel = getConfigOption(state.configOptions, "model");
+        const selected = state.record.session.config.model;
+        if (!selected || liveModel?.currentValue === selected) return clone(state.configOptions);
+        // A restored/removed selection may differ from the agent's fallback.
+        // Never present the fallback model's thinking levels as its own.
+        if (!this._catalogIsCurrent()) return liveModel ? [{ ...clone(liveModel), currentValue: selected }] : [];
+      }
       if (!this._catalogIsCurrent()) return [];
       const base = this.configurationCatalog.configOptions;
       const baseModel = getConfigOption(base, "model");
@@ -1053,19 +1061,19 @@
       const selectedReasoning = state.record.session.config.reasoningEffort ||
         String(this.getPreference(this.provider.reasoningPref) || "").trim() ||
         reasoning?.currentValue || null;
-      if (reasoning && selectedReasoning) reasoning.currentValue = selectedReasoning;
+      if (reasoning && configValues(reasoning).includes(selectedReasoning)) reasoning.currentValue = selectedReasoning;
       const mode = getConfigOption(options, "mode");
       if (this.provider.sessionMode && mode && state.record.session.config.agentMode) mode.currentValue = state.record.session.config.agentMode;
       return options;
     }
 
-    _syncRecordConfiguration(state) {
+    _syncRecordConfiguration(state, config = state.record.session.config) {
       const model = getConfigOption(state.configOptions, "model")?.currentValue;
       const reasoning = getConfigOption(state.configOptions, "reasoning_effort")?.currentValue;
-      if (model) state.record.session.config.model = model;
-      if (reasoning) state.record.session.config.reasoningEffort = reasoning;
-      else if (this.provider.id === "opencode") state.record.session.config.reasoningEffort = null;
-      if (this.provider.sessionMode) state.record.session.config.agentMode = getConfigOption(state.configOptions, "mode")?.currentValue || null;
+      if (model) config.model = model;
+      if (reasoning) config.reasoningEffort = reasoning;
+      else if (this.provider.id === "opencode") config.reasoningEffort = null;
+      if (this.provider.sessionMode) config.agentMode = getConfigOption(state.configOptions, "mode")?.currentValue || null;
     }
 
     async _requestConfig(params) {
@@ -1240,16 +1248,18 @@
           };
         }
       }
+      const modelUnavailable = this._modelUnavailable(state);
       return {
         agentId: this.provider.id,
         attachmentID: state.paper.attachmentID,
         paper: clone(state.paper),
         record,
         status: state.status,
-        error: state.error,
+        error: state.error || (modelUnavailable ? MODEL_UNAVAILABLE : null),
+        modelUnavailable,
         sourceChanged: state.sourceChanged,
         historyReadOnly: state.historyReadOnly,
-        configOptions: this._effectiveConfigurationOptions(state),
+        configOptions: this._sidebarOptions(state, modelUnavailable),
         pendingInteractions: clone([...state.interactions.values()].map((entry) => entry.public)),
         activityText: state.activityText,
         developerMode: this.developerModeEnabled,
@@ -1331,28 +1341,109 @@
       return this.acp.start({ cwd: state.record.session.workspacePath });
     }
 
-    async reload(attachmentID) {
+    _trackAction(start) {
+      if (this.stopped) return Promise.reject(new CodexChatError("CHAT_STOPPED", "对话服务已停止"));
+      const task = start();
+      this.actionTasks.add(task);
+      return task.finally(() => this.actionTasks.delete(task));
+    }
+
+    _assertActionIdle(state) {
+      if (state.turn || state.interactions.size || ["connecting", "generating", "cancelling", "waiting-approval"].includes(state.status)) {
+        throw new CodexChatError("TURN_ACTIVE", "请等待当前操作结束");
+      }
+    }
+
+    _assertActionCurrent(isCurrent) {
+      if (this.stopped || (isCurrent && !isCurrent())) throw new CodexChatError("ACTION_STALE", "当前操作所属视图已关闭或切换");
+    }
+
+    _preferredActionModel(paperModel) {
+      if (!this.refreshActionModels) return null;
+      return String(paperModel || "").trim() || String(this.getPreference(this.provider.modelPref) || "").trim() || null;
+    }
+
+    async _refreshActionCatalog(model = null, options) {
+      if (!this.refreshActionModels) return;
+      try { await this.refreshActionModels(model, options); }
+      catch (error) {
+        if (error?.code === "ACP_NOT_PREPARED") {
+          const setup = this.provider.id === "opencode" ? "请先在设置中检测 OpenCode" :
+            `请先在设置中准备并检测 ${this.provider.command} ${this.provider.version}`;
+          throw new CodexChatError("ACP_NOT_PREPARED", `${MODEL_REFRESH_FAILED}。${setup}`);
+        }
+        throw new CodexChatError("MODEL_REFRESH_FAILED", MODEL_REFRESH_FAILED);
+      }
+    }
+
+    _sidebarCatalogModel() {
+      return this.refreshActionModels && this._catalogIsCurrent() &&
+        getConfigOption(this.configurationCatalog.configOptions, "model");
+    }
+
+    _sidebarOptions(state, unavailable = this._modelUnavailable(state)) {
+      const options = this._effectiveConfigurationOptions(state);
+      const catalogModel = this._sidebarCatalogModel();
+      const live = getConfigOption(options, "model");
+      if (catalogModel && live && state.record.session.id) {
+        // A bound session may still advertise the pre-refresh model list. Its
+        // own mode/effort stay live, but never re-offer a removed model.
+        const selected = state.record.session.config.model || live.currentValue;
+        const model = { ...clone(catalogModel), currentValue: selected };
+        if (unavailable) model.options = (model.options || model.values || []).filter(entry =>
+          (typeof entry === "string" ? entry : entry?.value) !== selected);
+        options[options.indexOf(live)] = model;
+      }
+      return unavailable ? options.filter(option => option.id !== "reasoning_effort") : options;
+    }
+
+    _modelUnavailable(state, model = state.record.session.config.model || (!state.record.session.id &&
+      String(this.getPreference(this.provider.modelPref) || "").trim())) {
+      if (!this.refreshActionModels || !model) return false;
+      const lists = [state.configOptions];
+      if (this._catalogIsCurrent()) lists.push(this.configurationCatalog.configOptions);
+      return lists.some(options => {
+        const values = configValues(getConfigOption(options, "model"));
+        return values.length && !values.includes(model);
+      });
+    }
+
+    reload(attachmentID, options) {
+      return this._trackAction(() => this._reload(attachmentID, options));
+    }
+
+    async _reload(attachmentID, { isCurrent } = {}) {
       const state = await this._stateForAttachment(attachmentID);
-      if (state.turn) throw new CodexChatError("TURN_ACTIVE", "当前论文仍在生成回复");
+      this._assertActionIdle(state);
+      this._assertActionCurrent(isCurrent);
+      const previousStatus = state.status;
+      const previousError = state.error;
       state.status = "connecting";
       state.error = null;
       state.activityText = null;
       this._emit(state);
       try {
-        await this._startACP(state);
-        await this.acp.refreshAuthenticationStatus();
-        if (!state.record.session.id) {
-          state.status = "ready";
-          await this._refreshSourceState(state);
-          this._emit(state);
-          return this._snapshot(state);
+        const preferred = state.record.session.id ? null : this._preferredActionModel(state.record.session.config.model);
+        await this._refreshActionCatalog(preferred, preferred ? { allowMissing: true } : undefined);
+        this._assertActionCurrent(isCurrent);
+        // The isolated probe already obtained options for an empty sidebar.
+        if (state.record.session.id || !this.refreshActionModels) {
+          await this._startACP(state);
+          this._assertActionCurrent(isCurrent);
+          await this.acp.refreshAuthenticationStatus();
+          this._assertActionCurrent(isCurrent);
+          if (state.record.session.id) await this._loadRemoteSession(state, { isCurrent });
         }
-        await this._loadRemoteSession(state);
-        state.status = "ready";
+        await this._refreshSourceState(state);
+        state.status = !state.record.session.id && this.refreshActionModels ? "idle" : "ready";
       }
       catch (error) {
         state.replay = null;
-        if (state.record.session.id && isMissingSessionError(error)) {
+        if (["ACTION_STALE", "MODEL_REFRESH_FAILED", "ACP_NOT_PREPARED"].includes(error.code)) {
+          state.status = previousStatus;
+          state.error = error.code === "ACTION_STALE" ? previousError : error.message;
+        }
+        else if (state.record.session.id && isMissingSessionError(error)) {
           state.historyReadOnly = true;
           state.status = "thread-missing";
           state.error = `${this.provider.label} 会话已不存在；本地历史仅供查看。请确认新建会话。`;
@@ -1362,12 +1453,11 @@
           state.error = error.message || "无法恢复 Agent 会话";
         }
       }
-      await this._refreshSourceState(state);
       this._emit(state);
       return this._snapshot(state);
     }
 
-    async _loadRemoteSession(state, { replacement = null } = {}) {
+    async _loadRemoteSession(state, { replacement = null, isCurrent } = {}) {
       const desiredConfig = { ...state.record.session.config, ...replacement };
       this.sessionStates.set(state.record.session.id, state);
       this._clearScheduledSave(state);
@@ -1391,13 +1481,19 @@
           cwd: state.record.session.workspacePath,
           mcpServers: []
         });
+        this._assertActionCurrent(isCurrent);
         state.configOptions = Agents.normalizeConfigOptions(result?.configOptions, this.provider.id);
         state.modeInfo = result?.modes || null;
         await this._enforceAgentMode(state);
         for (const [configId, key] of [["model", "model"], ["reasoning_effort", "reasoningEffort"], ...(this.provider.sessionMode ? [["mode", "agentMode"]] : [])]) {
+          this._assertActionCurrent(isCurrent);
           const requested = desiredConfig[key];
           const option = getConfigOption(state.configOptions, configId);
-          this._verifyStoredConfiguration(state, configId, desiredConfig);
+          const proposed = configId === "model" && replacement?.model === requested &&
+            configValues(this._sidebarCatalogModel()).includes(requested);
+          // An explicitly selected new catalog entry may not yet occur in the
+          // old session/load list. Only a confirmed live RPC can apply it.
+          if (!proposed || !option) this._verifyStoredConfiguration(state, configId, desiredConfig);
           if (!requested || !option || option.currentValue === requested) continue;
           const changed = await this._requestConfig({ sessionId: state.record.session.id, configId, value: requested });
           if (getConfigOption(changed?.configOptions, configId)?.currentValue !== requested) {
@@ -1405,7 +1501,21 @@
           }
           state.configOptions = changed.configOptions;
         }
-        this._syncRecordConfiguration(state);
+        this._assertActionCurrent(isCurrent);
+        if (this.refreshActionModels) {
+          const actualModel = getConfigOption(state.configOptions, "model")?.currentValue;
+          if (this._modelUnavailable(state, desiredConfig.model || actualModel) ||
+              (desiredConfig.model && actualModel !== desiredConfig.model)) {
+            throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
+          }
+        }
+        // A manual reconfiguration is not a request to replace history or
+        // reconcile uncertain delivery. Keep the local mirror/drafts intact.
+        if (replacement && this.refreshActionModels) {
+          state.historyReadOnly = false;
+          state.remoteReady = true;
+          return;
+        }
         const replay = state.replay || [];
         this._normalizeReplay(state, replay);
         const thoughtTurns = transcript => {
@@ -1455,24 +1565,23 @@
           }
         }
         normalizeTranscriptScreenshots(replay);
-        state.record.transcript = replay;
         const sentScreenshotIDs = new Set(replay.flatMap((entry) =>
           normalizeStoredScreenshots(entry?.screenshots).map((screenshot) => screenshot.id)
         ));
-        state.record.draft.screenshots = normalizeStoredScreenshots(
-          state.record.draft?.screenshots
-        ).filter((screenshot) => !sentScreenshotIDs.has(screenshot.id));
-        state.record.session.pdfAttached = replay.some(
-          (entry) => entry.kind === "message" && entry.role === "user"
-        );
-        state.record.sync = {
-          state: "synced",
-          lastSyncedAt: this.now(),
-          lastError: null
+        const config = { ...state.record.session.config };
+        this._syncRecordConfiguration(state, config);
+        const next = {
+          ...state.record,
+          transcript: replay,
+          draft: { screenshots: normalizeStoredScreenshots(state.record.draft?.screenshots)
+            .filter(screenshot => !sentScreenshotIDs.has(screenshot.id)) },
+          session: { ...state.record.session, config, pdfAttached: replay.some(entry => entry.kind === "message" && entry.role === "user") },
+          sync: { state: "synced", lastSyncedAt: this.now(), lastError: null }
         };
+        if (!replacement) await this.cache.save(state.paper, next);
+        state.record = next;
         state.historyReadOnly = false;
         state.remoteReady = true;
-        if (!replacement) await this.cache.save(state.paper, state.record);
       }
       catch (error) {
         state.remoteReady = false;
@@ -1495,21 +1604,29 @@
       state.permissionVerified = true;
     }
 
-    async setAccessMode(attachmentID, requested) {
+    setAccessMode(attachmentID, requested) {
+      return this._trackAction(() => this._setAccessMode(attachmentID, requested));
+    }
+
+    async _setAccessMode(attachmentID, requested) {
       const state = await this._stateForAttachment(attachmentID);
-      if (state.turn || ["connecting", "cancelling", "waiting-approval"].includes(state.status)) {
-        throw new CodexChatError("TURN_ACTIVE", "Wait for the current operation before changing access mode");
-      }
+      this._assertActionCurrent();
+      this._assertActionIdle(state);
       if (this.provider.id !== "codex" || !Agents.validMode(requested, "codex")) {
         throw new CodexChatError("CONFIG_FORBIDDEN", "This Agent has no selectable access mode");
       }
       const previous = state.record.session.config.mode;
       if (!state.record.session.id) {
         // Before session/new this is only a local intent; no process permissions change.
-        state.record.session.config.mode = requested;
-        try { await this.cache.save(state.paper, state.record); }
-        catch (error) { state.record.session.config.mode = previous; throw error; }
+        const previousStatus = state.status;
+        state.status = "connecting";
         this._emit(state);
+        try {
+          const config = { ...state.record.session.config, mode: requested };
+          await this.cache.save(state.paper, { ...state.record, session: { ...state.record.session, config } });
+          state.record.session.config = config;
+        }
+        finally { state.status = previousStatus; this._emit(state); }
         return this._snapshot(state);
       }
       state.status = "connecting";
@@ -1546,197 +1663,134 @@
         if (!selected) continue;
         const option = getConfigOption(state.configOptions, id);
         const values = configValues(option);
+        if (id === "model" && this.refreshActionModels && (!option || this._modelUnavailable(state, selected))) {
+          throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE, { id, selected });
+        }
         if ((this.provider.id === "opencode" && (!option || !values.length)) || (option && values.length && !values.includes(selected))) {
           throw new CodexChatError("CONFIG_UNAVAILABLE", message, { id, selected });
         }
       }
     }
 
-    async refreshConfigurationCatalog() {
-      await this.initialize();
-      if (this.catalogRefresh) return this.catalogRefresh;
-      this.catalogRefresh = this._refreshConfigurationCatalog();
-      try {
-        return await this.catalogRefresh;
-      }
-      finally {
-        this.catalogRefresh = null;
-      }
+    refreshConfigurationCatalog() {
+      return this._runCatalogProbe(false, null);
     }
 
-    async _refreshConfigurationCatalog() {
-      if (this.provider.id === "opencode") return this._refreshOpenCodeConfigurationCatalog();
-      if (this.provider.id === "pi") return this._refreshPiConfigurationCatalog();
-      await this.acp.start();
-      await this.acp.refreshAuthenticationStatus();
-      const cwd = await this.cache.ensureConfigurationWorkspace();
-      let probeSessionID = null;
-      let catalog = null;
-      let failure = null;
-      let cleanupWarning = null;
-      try {
-        const created = await this.acp.request("session/new", { cwd, mcpServers: [] });
-        probeSessionID = created?.sessionId || null;
-        if (!probeSessionID) {
-          throw new CodexChatError(
-            "CONFIG_CATALOG_SESSION_FAILED",
-            "codex-acp 未返回配置检测 session ID"
-          );
+    // Run only on the router's dedicated probe service. A null model reads
+    // IDs and the initial model's options without switching. The returned
+    // snapshot is detached; a failed refresh leaves the previous catalog intact.
+    // allowMissing is for a saved preference only: refresh the list even if it
+    // disappeared, without choosing a substitute or changing the paper record.
+    refreshModelCatalog(model = null, { allowMissing = false } = {}) {
+      return this._runCatalogProbe(true, model, allowMissing === true);
+    }
+
+    async _runCatalogProbe(lightweight, model, allowMissing = false) {
+      if (this.catalogRefresh) {
+        if (!lightweight && !this.lightweightCatalogRefresh) return this.catalogRefresh;
+        throw new CodexChatError("CATALOG_BUSY", "模型目录检测已在进行中");
+      }
+      const fingerprint = this._runtimeFingerprint();
+      // OpenCode has no Node dependency, but its subprocess PATH can use the
+      // selected Node directory. Don't mix two PATHs within a single probe.
+      const launchNode = () => this.provider.id === "opencode" ? this.getPreference(Constants.PREFS.codexNodePath) : null;
+      const nodePath = launchNode();
+      const assertCurrent = () => {
+        if (this.stopped) throw new CodexChatError("CHAT_STOPPED", "模型目录检测已停止");
+        if (fingerprint !== this._runtimeFingerprint() || nodePath !== launchNode()) {
+          throw new CodexChatError("CONFIG_CATALOG_STALE", "检测期间运行环境已改变");
         }
-        let currentOptions = await this._enforceAgentModeForSession(
-          probeSessionID,
-          created.configOptions || [],
-          created.modes || null
-        );
-        const modelOption = getConfigOption(currentOptions, "model");
+      };
+      this.lightweightCatalogRefresh = lightweight;
+      this.catalogRefresh = this._trackAction(() => this._probeCatalog({ lightweight, model, allowMissing, fingerprint, assertCurrent }));
+      try { return await this.catalogRefresh; }
+      finally { this.catalogRefresh = null; this.lightweightCatalogRefresh = false; }
+    }
+
+    async _probeCatalog({ lightweight, model, allowMissing, fingerprint, assertCurrent }) {
+      assertCurrent();
+      await this.initialize();
+      assertCurrent();
+      const { id, label } = this.provider;
+      let sessionId = null, catalog, cleanupWarning;
+      try {
+        // start() checks the prepared runtime and never enables downloads.
+        await this.acp.start();
+        assertCurrent();
+        if (id === "codex") await this.acp.refreshAuthenticationStatus();
+        assertCurrent();
+        const cwd = id === "opencode" ? this.acp.nativeRuntime.getWorkingDirectory() : await this.cache.ensureConfigurationWorkspace();
+        assertCurrent();
+        const created = await this.acp.request("session/new", { cwd, mcpServers: [] });
+        sessionId = created?.sessionId;
+        assertCurrent();
+        if (!sessionId) throw new CodexChatError("SESSION_NEW_FAILED", `${label} 未返回探测 session ID`);
+        const configOptions = ChatCache.catalogSelectOptions(created.configOptions, id);
+        const modelOption = getConfigOption(configOptions, "model");
         const models = configValues(modelOption);
-        if (!modelOption || !models.length) {
-          throw new CodexChatError(
-            "CONFIG_CATALOG_EMPTY",
-            "codex-acp 未返回可选择的模型；请检查本机 Codex 登录和模型权限"
-          );
+        if (!models.length || (id === "opencode" && models.length > 10000)) {
+          throw new CodexChatError(id === "pi" ? "ACP_NOT_AUTHENTICATED" : "CONFIG_CATALOG_EMPTY", `${label} 未返回可用模型目录；请检查本机模型配置和登录状态`);
+        }
+        const requestedAvailable = model !== null && models.includes(model);
+        if (model !== null && !requestedAvailable && !allowMissing) throw new CodexChatError("CONFIG_UNAVAILABLE", "指定模型已不可用");
+        let current = configOptions;
+        if (id === "codex" && !lightweight) {
+          const enforced = await this._enforceAgentModeForSession(sessionId, created.configOptions, created.modes);
+          current = ChatCache.catalogSelectOptions(enforced, id);
         }
         const configOptionsByModel = Object.create(null);
-        for (const model of models) {
-          if (getConfigOption(currentOptions, "model")?.currentValue !== model) {
-            const changed = await this._requestConfig({
-              sessionId: probeSessionID,
-              configId: "model",
-              value: model
-            });
-            if (!Array.isArray(changed?.configOptions)) {
-              throw new CodexChatError(
-                "CONFIG_CATALOG_MODEL_FAILED",
-                `codex-acp 未返回模型 ${model} 的配置选项`
-              );
-            }
-            currentOptions = changed.configOptions;
+        const initial = modelOption.currentValue;
+        const initialKnown = models.includes(initial);
+        const targets = lightweight ? new Set([...(initialKnown ? [initial] : []), ...(requestedAvailable ? [model] : [])]) : models;
+        for (const target of targets) {
+          assertCurrent();
+          if (getConfigOption(current, "model")?.currentValue !== target) {
+            const changed = await this._requestConfig({ sessionId, configId: "model", value: target });
+            current = ChatCache.catalogSelectOptions(changed?.configOptions, id);
           }
-          if (getConfigOption(currentOptions, "model")?.currentValue !== model) {
-            throw new CodexChatError(
-              "CONFIG_CATALOG_MODEL_MISMATCH",
-              `codex-acp 未能切换到模型 ${model}`
-            );
+          const effort = getConfigOption(current, "reasoning_effort");
+          if (getConfigOption(current, "model")?.currentValue !== target ||
+              (id === "pi" && !effort) || (effort && !configValues(effort).includes(effort.currentValue))) {
+            throw new CodexChatError("CONFIG_CATALOG_MODEL_FAILED", `${label} 未确认所选模型的配置`);
           }
-          configOptionsByModel[model] = catalogConfigOptions(currentOptions);
+          configOptionsByModel[target] = current;
         }
-        catalog = {
-          schemaVersion: Constants.ACP_SCHEMA_VERSION,
-          adapterVersion: this.provider.version,
-          runtimeFingerprint: this._runtimeFingerprint(),
-          updatedAt: this.now(),
-          configOptions: catalogConfigOptions(created.configOptions || currentOptions),
-          configOptionsByModel
-        };
+        assertCurrent();
+        catalog = { schemaVersion: Constants.ACP_SCHEMA_VERSION, adapterVersion: this.provider.version,
+          runtimeFingerprint: fingerprint, updatedAt: this.now(), configOptions: initialKnown ? configOptions : [modelOption], configOptionsByModel };
+        if (id === "opencode") {
+          // The native collector enforces byte/model limits. Intersect the
+          // result with ACP IDs; only explicit boolean grants leave the probe.
+          const capabilities = await this.acp.nativeRuntime.readModelCatalog();
+          catalog.modelCapabilities = Object.create(null);
+          for (const value of models) {
+            const entry = Object.hasOwn(capabilities, value) && capabilities[value];
+            catalog.modelCapabilities[value] = { image: entry?.image === true, pdf: entry?.pdf === true };
+          }
+        }
       }
-      catch (error) {
-        failure = error;
-      }
-
-      if (probeSessionID) {
+      finally {
         try {
-          await this.acp.request("session/close", { sessionId: probeSessionID });
+          if (sessionId && id !== "pi") await this.acp.request("session/close", { sessionId });
         }
         catch (error) {
-          cleanupWarning = new CodexChatError(
-            "CONFIG_CATALOG_CLOSE_FAILED",
-            "配置选项已读取，但临时空 session 关闭失败",
-            {
-              sessionId: probeSessionID,
-              cause: error?.message || String(error)
-            }
-          );
+          if (id !== "codex" || lightweight) throw error;
+          // Preserve the existing settings diagnostic for a full Codex scan.
+          cleanupWarning = new CodexChatError("CONFIG_CATALOG_CLOSE_FAILED", "配置选项已读取，但临时空 session 关闭失败",
+            { sessionId, cause: error?.message || String(error) });
           this.log("Configuration probe session close failed", cleanupWarning);
         }
+        finally {
+          if (lightweight || id !== "codex") await this.acp.stop();
+        }
       }
-      if (failure) throw failure;
-      this.configurationCatalog = await this.cache.saveConfigurationCatalog(catalog);
-      for (const state of this.states.values()) {
-        if (!state.record.session.id) this._emit(state);
-      }
+      assertCurrent();
+      const saved = await this.cache.saveConfigurationCatalog(catalog, assertCurrent);
+      assertCurrent();
+      this.configurationCatalog = saved;
+      this.notifyDefaultConfigurationChanged();
       const snapshot = this.getConfigurationCatalog();
       return cleanupWarning ? { ...snapshot, cleanupWarning } : snapshot;
-    }
-
-    async _refreshOpenCodeConfigurationCatalog() {
-      let sessionID = null;
-      try {
-        await this.acp.start();
-        const cwd = this.acp.nativeRuntime.getWorkingDirectory();
-        const created = await this.acp.request("session/new", { cwd, mcpServers: [] });
-        sessionID = created?.sessionId;
-        if (!sessionID) throw new CodexChatError("SESSION_NEW_FAILED", "OpenCode 未返回探测 session ID");
-        const options = catalogConfigOptions(Agents.normalizeConfigOptions(created.configOptions, "opencode"), true);
-        const models = configValues(getConfigOption(options, "model"));
-        if (!models.length || models.length > 10000) throw new CodexChatError("CONFIG_CATALOG_EMPTY", "OpenCode 未返回可用模型；请先在终端配置模型或登录");
-        const configOptionsByModel = Object.create(null);
-        let current = options;
-        for (const model of models) {
-          if (this.stopped) throw new CodexChatError("CHAT_STOPPED", "OpenCode 检测已停止");
-          if (getConfigOption(current, "model")?.currentValue !== model) {
-            current = (await this._requestConfig({ sessionId: sessionID, configId: "model", value: model }))?.configOptions;
-          }
-          if (getConfigOption(current, "model")?.currentValue !== model) throw new CodexChatError("CONFIG_APPLY_FAILED", "OpenCode 未确认探测模型");
-          configOptionsByModel[model] = catalogConfigOptions(current, true);
-        }
-        const capabilities = await this.acp.nativeRuntime.readModelCatalog();
-        const modelCapabilities = Object.create(null);
-        for (const model of models) {
-          modelCapabilities[model] = { image: capabilities[model]?.image === true, pdf: capabilities[model]?.pdf === true };
-        }
-        await this.acp.request("session/close", { sessionId: sessionID });
-        sessionID = null;
-        if (this.stopped) throw new CodexChatError("CHAT_STOPPED", "OpenCode 检测已停止");
-        this.configurationCatalog = await this.cache.saveConfigurationCatalog({
-          schemaVersion: Constants.ACP_SCHEMA_VERSION, adapterVersion: this.provider.version,
-          runtimeFingerprint: this._runtimeFingerprint(), updatedAt: this.now(),
-          configOptions: options, configOptionsByModel, modelCapabilities
-        });
-        return this.getConfigurationCatalog();
-      }
-      finally {
-        if (sessionID) {
-          try { await this.acp.request("session/close", { sessionId: sessionID }); } catch (_error) {}
-        }
-        await this.acp.stop();
-      }
-    }
-
-    async _refreshPiConfigurationCatalog() {
-      try {
-        await this.acp.start();
-        const cwd = await this.cache.ensureConfigurationWorkspace();
-        const created = await this.acp.request("session/new", { cwd, mcpServers: [] });
-        if (!created?.sessionId) throw new CodexChatError("SESSION_NEW_FAILED", "Pi returned no session ID");
-        const options = catalogConfigOptions(Agents.normalizeConfigOptions(created.configOptions, "pi"));
-        const models = configValues(getConfigOption(options, "model"));
-        if (!models.length) throw new CodexChatError("ACP_NOT_AUTHENTICATED", "Configure a model provider in the local pi CLI, then detect again");
-        // Thinking levels depend on the model. Query each in this dedicated,
-        // prompt-free probe session instead of cloning the first model's list.
-        const configOptionsByModel = Object.create(null);
-        let currentOptions = options;
-        for (const model of models) {
-          if (getConfigOption(currentOptions, "model")?.currentValue !== model) {
-            const changed = await this._requestConfig({ sessionId: created.sessionId, configId: "model", value: model });
-            currentOptions = changed?.configOptions;
-          }
-          if (getConfigOption(currentOptions, "model")?.currentValue !== model ||
-              !configValues(getConfigOption(currentOptions, "reasoning_effort")).length) {
-            throw new CodexChatError("CONFIG_CATALOG_MODEL_FAILED", "Pi did not return this model's thinking levels");
-          }
-          configOptionsByModel[model] = catalogConfigOptions(currentOptions);
-        }
-        this.configurationCatalog = await this.cache.saveConfigurationCatalog({
-          schemaVersion: Constants.ACP_SCHEMA_VERSION, adapterVersion: this.provider.version,
-          runtimeFingerprint: this._runtimeFingerprint(), updatedAt: this.now(),
-          configOptions: options, configOptionsByModel
-        });
-        return this.getConfigurationCatalog();
-      }
-      finally {
-        // Pi has no session/close. Disconnect the dedicated probe without deleting paper history.
-        await this.acp.stop();
-      }
     }
 
     _normalizeReplay(state, replay) {
@@ -1819,6 +1873,12 @@
       state.configOptions = Agents.normalizeConfigOptions(result.configOptions, this.provider.id);
       state.modeInfo = result.modes || null;
       this.sessionStates.set(result.sessionId, state);
+      const paperModelSelected = Boolean(state.record.session.config.model);
+      if (this.refreshActionModels && !paperModelSelected) {
+        // Keep the intended model even when applying it to this newly allocated
+        // session fails. A later load must not silently accept its fallback.
+        state.record.session.config.model = String(this.getPreference(this.provider.modelPref) || "").trim() || null;
+      }
       state.record.sync.state = "session-created";
       await this.cache.save(state.paper, state.record);
       await this._enforceAgentMode(state);
@@ -1835,10 +1895,17 @@
       ];
       for (const [configID, preference, recordKey, label] of selections) {
         const option = getConfigOption(state.configOptions, configID);
-        if (!option) continue;
+        const useDefault = preference && !(this.refreshActionModels && paperModelSelected && configID === "reasoning_effort");
         const requested = String(
-          state.record.session.config[recordKey] || (preference ? this.getPreference(preference) : "") || ""
+          state.record.session.config[recordKey] || (useDefault ? this.getPreference(preference) : "") || ""
         ).trim();
+        if (!option) {
+          if (this.refreshActionModels && requested && configID === "model") {
+            state.record.session.config.model = requested;
+            throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
+          }
+          continue;
+        }
         const values = configValues(option);
         if (requested && values.length && !values.includes(requested)) {
           state.record.session.config[recordKey] = requested;
@@ -1856,7 +1923,7 @@
           });
           if (Array.isArray(changed?.configOptions)) state.configOptions = changed.configOptions;
           const applied = getConfigOption(state.configOptions, configID)?.currentValue;
-          if ((this.provider.id === "opencode" || applied) && applied !== requested) {
+          if ((this.refreshActionModels || this.provider.id === "opencode" || applied) && applied !== requested) {
             throw new CodexChatError(
               "CONFIG_APPLY_FAILED",
               `${label}未能应用到新会话`
@@ -2106,7 +2173,8 @@
       if (!message && !screenshotContexts.length) {
         throw new CodexChatError("PROMPT_EMPTY", "请输入问题或添加 PDF 截图");
       }
-      if (state.turn) throw new CodexChatError("TURN_ACTIVE", "同一 PDF 同时只能进行一个 turn");
+      this._assertActionIdle(state);
+      if (this._modelUnavailable(state)) throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
       if (state.historyReadOnly) throw new CodexChatError("THREAD_MISSING", "请先确认新建会话");
       if (state.record.sync.state === "delivery-uncertain") {
         throw new CodexChatError(
@@ -2114,7 +2182,10 @@
           "上一条消息的交付状态不确定，请先重新加载会话对账，避免重复发送"
         );
       }
-      await this._refreshSourceState(state);
+      const previousStatus = state.status;
+      if (this.refreshActionModels) state.status = "connecting";
+      try { await this._refreshSourceState(state); }
+      finally { if (this.refreshActionModels) state.status = previousStatus; }
       if (state.sourceChanged) {
         throw new CodexChatError(
           "SOURCE_CHANGED",
@@ -2154,6 +2225,7 @@
         }
         await this._enforceAgentMode(state);
         if (turn.cancelled) throw new CodexChatError("TURN_CANCELLED", "本轮已停止");
+        if (this._modelUnavailable(state)) throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
 
         const firstPrompt = !state.record.session.pdfAttached;
         turn.firstPrompt = firstPrompt;
@@ -2171,6 +2243,16 @@
         state.record.transcript.push(userEntry);
         state.record.sync.state = "sending";
         await this.cache.save(state.paper, state.record);
+        // Another Reader may refresh the shared catalog during the mirror
+        // write. Nothing has reached session/prompt yet: roll back locally.
+        const missingImageCapability = this.provider.id === "opencode" && screenshotContexts.length && !this._openCodeModelCapability(state, "image");
+        if (this._modelUnavailable(state) || missingImageCapability) {
+          state.record.transcript = state.record.transcript.filter(entry => entry !== userEntry);
+          userEntry = null;
+          turn.userEntryID = null;
+          if (missingImageCapability) throw new CodexChatError("MODEL_IMAGE_UNSUPPORTED", "当前 OpenCode 模型未确认支持图片；完整截图草稿已保留");
+          throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
+        }
         state.status = "generating";
         this._emit(state);
         const prompt = firstPrompt
@@ -2257,18 +2339,24 @@
       return this._snapshot(state);
     }
 
-    async setSessionConfig(attachmentID, configID, value) {
+    setSessionConfig(attachmentID, configID, value, options) {
+      return this._trackAction(() => this._setSessionConfig(attachmentID, configID, value, options));
+    }
+
+    async _setSessionConfig(attachmentID, configID, value, { isCurrent } = {}) {
       const state = await this._stateForAttachment(attachmentID);
-      if (state.turn || ["connecting", "cancelling", "waiting-approval"].includes(state.status)) throw new CodexChatError("TURN_ACTIVE", "生成期间不能更改会话配置");
+      this._assertActionCurrent(isCurrent);
+      this._assertActionIdle(state);
       if (configID === "mode" && !this.provider.sessionMode) return this.setAccessMode(attachmentID, value);
       if (!["model", "reasoning_effort", ...(this.provider.sessionMode ? ["mode"] : [])].includes(configID)) {
         throw new CodexChatError("CONFIG_FORBIDDEN", "不允许修改该 ACP 配置项");
       }
       const requested = String(value || "").trim();
-      const availableOptions = this._effectiveConfigurationOptions(state);
+      const availableOptions = this._sidebarOptions(state);
       const option = getConfigOption(availableOptions, configID);
       const values = configValues(option);
-      if (!requested || !option || (values.length && !values.includes(requested))) {
+      if (!requested || !option || ((values.length || (this.refreshActionModels && configID === "model")) && !values.includes(requested)) ||
+          (configID !== "model" && this._modelUnavailable(state))) {
         throw new CodexChatError("CONFIG_UNAVAILABLE", "所选配置已不可用");
       }
 
@@ -2276,15 +2364,41 @@
       const previousOptions = clone(state.configOptions);
       const recordKey = configID === "model" ? "model" : configID === "mode" ? "agentMode" : "reasoningEffort";
       if (!state.record.session.id) {
-        state.record.session.config[recordKey] = requested;
-        if (configID === "model") {
-          const modelOptions = this._catalogOptionsForModel(requested);
-          const reasoning = getConfigOption(modelOptions, "reasoning_effort");
-          state.record.session.config.reasoningEffort = reasoning?.currentValue || null;
-        }
-        try { await this.cache.save(state.paper, state.record); }
-        catch (error) { state.record.session.config = previousConfig; throw error; }
+        const previousStatus = state.status;
+        state.status = "connecting";
         this._emit(state);
+        try {
+          const next = { ...previousConfig, [recordKey]: requested };
+          if (configID === "model") {
+            let modelOptions;
+            if (this.refreshActionModels) {
+              const detail = () => {
+                const byModel = this.configurationCatalog.configOptionsByModel || {};
+                const options = Object.hasOwn(byModel, requested) && byModel[requested];
+                return this._catalogIsCurrent() && getConfigOption(options || [], "model")?.currentValue === requested ? options : null;
+              };
+              modelOptions = detail();
+              if (!modelOptions) {
+                await this._refreshActionCatalog(requested);
+                this._assertActionCurrent(isCurrent);
+                modelOptions = detail();
+              }
+              if (this._modelUnavailable(state, requested)) throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
+              if (!modelOptions) throw new CodexChatError("MODEL_REFRESH_FAILED", MODEL_REFRESH_FAILED);
+            }
+            else modelOptions = this._catalogOptionsForModel(requested);
+            next.reasoningEffort = getConfigOption(modelOptions, "reasoning_effort")?.currentValue || null;
+          }
+          this._assertActionCurrent(isCurrent);
+          await this.cache.save(state.paper, { ...state.record, session: { ...state.record.session, config: next } });
+          state.record.session.config = next;
+          state.error = null;
+        }
+        catch (error) {
+          if (error.code !== "ACTION_STALE") state.error = error.message;
+          throw error;
+        }
+        finally { state.status = previousStatus; this._emit(state); }
         return this._snapshot(state);
       }
 
@@ -2293,26 +2407,36 @@
       this._emit(state);
       try {
         await this._startACP(state);
+        this._assertActionCurrent(isCurrent);
         if (!state.remoteReady) {
-          const replacement = this.provider.id === "opencode"
+          const replacement = this.refreshActionModels || this.provider.id === "opencode"
             ? { [recordKey]: requested, ...(configID === "model" ? { reasoningEffort: null } : {}) } : null;
-          await this._loadRemoteSession(state, { replacement });
+          await this._loadRemoteSession(state, { replacement, isCurrent });
         }
+        this._assertActionCurrent(isCurrent);
         const liveOption = getConfigOption(state.configOptions, configID);
         const liveValues = configValues(liveOption);
-        if (!liveOption || (liveValues.length && !liveValues.includes(requested))) {
+        const proposed = configID === "model" && configValues(this._sidebarCatalogModel()).includes(requested);
+        if (!liveOption || (!proposed && liveValues.length && !liveValues.includes(requested))) {
           throw new CodexChatError("CONFIG_UNAVAILABLE", "所选配置已不可用");
         }
         const result = liveOption.currentValue === requested ? { configOptions: state.configOptions }
           : await this._requestConfig({ sessionId: state.record.session.id, configId: configID, value: requested });
+        this._assertActionCurrent(isCurrent);
         if (Array.isArray(result?.configOptions)) state.configOptions = result.configOptions;
         const applied = getConfigOption(state.configOptions, configID)?.currentValue;
-        if ((this.provider.id === "opencode" || applied) && applied !== requested) {
+        if ((this.refreshActionModels || this.provider.id === "opencode" || applied) && applied !== requested) {
           throw new CodexChatError("CONFIG_APPLY_FAILED", "Agent 未应用所选配置");
         }
+        if (configID === "model" && this._modelUnavailable(state, requested)) {
+          throw new CodexChatError("CONFIG_UNAVAILABLE", MODEL_UNAVAILABLE);
+        }
         this._syncRecordConfiguration(state);
-        state.status = "ready";
+        if (this.refreshActionModels && configID === "model") {
+          state.record.session.config.reasoningEffort = getConfigOption(state.configOptions, "reasoning_effort")?.currentValue || null;
+        }
         await this.cache.save(state.paper, state.record);
+        state.status = "ready";
         this._emit(state);
         return this._snapshot(state);
       }
@@ -2327,15 +2451,37 @@
       }
     }
 
-    async rebuild(attachmentID, reason = "user-reset") {
+    rebuild(attachmentID, reason, options) {
+      return this._trackAction(() => this._rebuild(attachmentID, reason, options));
+    }
+
+    async _rebuild(attachmentID, reason = "user-reset", { isCurrent } = {}) {
       const state = await this._stateForAttachment(attachmentID);
-      if (state.turn) {
-        throw new CodexChatError("TURN_ACTIVE", "请先停止并等待当前 turn 结束，再新建会话");
-      }
-      await this._settleToolImageCaptures(state);
+      this._assertActionCurrent(isCurrent);
+      this._assertActionIdle(state);
+      const previousStatus = state.status;
+      state.status = "connecting";
+      this._emit(state);
       const oldSessionID = state.record.session.id;
-      if (this.provider.id === "opencode") await this.acp.stop();
-      const result = await this.cache.archiveAndReset(state.paper, reason);
+      let result;
+      try {
+        // The new paper record follows the settings default, not the model in
+        // the thread about to be archived. Its disappearance must not hide the new list.
+        const preferred = this._preferredActionModel();
+        await this._refreshActionCatalog(preferred, preferred ? { allowMissing: true } : undefined);
+        await this._settleToolImageCaptures(state);
+        this._assertActionCurrent(isCurrent);
+        if (this.provider.id === "opencode") await this.acp.stop();
+        this._assertActionCurrent(isCurrent);
+        this._clearScheduledSave(state);
+        result = await this.cache.archiveAndReset(state.paper, reason);
+      }
+      catch (error) {
+        state.status = previousStatus;
+        if (error.code !== "ACTION_STALE") state.error = error.message;
+        this._emit(state);
+        throw error;
+      }
       if (oldSessionID) this.sessionStates.delete(oldSessionID);
       state.record = result.record;
       state.status = "idle";
@@ -2412,7 +2558,7 @@
 
     notifyDefaultConfigurationChanged() {
       for (const state of this.states.values()) {
-        if (!state.record.session.id) this._emit(state);
+        if (!state.record.session.id || this.refreshActionModels) this._emit(state);
       }
     }
 
@@ -2728,7 +2874,7 @@
         state.configOptions = update.configOptions ? Agents.normalizeConfigOptions(update.configOptions, this.provider.id) : state.configOptions;
         // Configuration RPCs and replay can emit intermediate model defaults.
         // Keep the user's pending/saved selection until the reply is confirmed.
-        if (state.status !== "connecting" && !state.replay) this._syncRecordConfiguration(state);
+        if (state.status !== "connecting" && !state.replay && !this._modelUnavailable(state)) this._syncRecordConfiguration(state);
       }
       else if (kind === "current_mode_update" && this.provider.id === "codex") {
         if (state.modeInfo) state.modeInfo.currentModeId = update.currentModeId;
@@ -2746,6 +2892,7 @@
 
     _interaction(state, publicData, cancelResult) {
       const id = this.randomID();
+      const previousStatus = state.status;
       let resolvePromise;
       let settled = false;
       const promise = new Promise((resolve) => { resolvePromise = resolve; });
@@ -2756,7 +2903,8 @@
           if (settled) return;
           settled = true;
           state.interactions.delete(id);
-          if (state.turn) state.status = "generating";
+          if (!state.interactions.size) state.status = state.turn ? "generating" :
+            (previousStatus === "waiting-approval" ? "ready" : previousStatus);
           resolvePromise(result);
           this._emit(state);
         },
@@ -2863,7 +3011,10 @@
         state.interactions.clear();
       }
       await this.acp.shutdown();
-      await Promise.allSettled(turns);
+      // Drain the complete commit, including publication to state.record. A
+      // final save queued between archive/save and publication resurrects the
+      // old session or silently discards an acknowledged configuration change.
+      await Promise.allSettled([...turns, ...this.actionTasks]);
       await Promise.all([...this.states.values()].map((state) =>
         this._settleToolImageCaptures(state)
       ));

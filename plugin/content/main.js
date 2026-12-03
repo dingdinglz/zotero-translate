@@ -76,23 +76,21 @@ var SmartPaperTranslatorPlugin = {
       stylesheetText: itemTreeStylesheet,
       log: (message, error) => this.log(message, error)
     });
-    this.acpClient = modules.ACP.createZoteroACPClient({
-      getPreference,
-      setPreference,
-      log: (message, error) => this.log(message, error)
-    });
     this.chatCache = modules.ChatCache.createZoteroChatCache({
       onError: (message, error) => this.log(message, error)
     });
-    this.codexChatService = new modules.CodexChat.CodexChatService({
+    const createCodexService = () => new modules.CodexChat.CodexChatService({
       getPreference,
       paperRepository: this.paperRepository,
       cache: this.chatCache,
-      acpClient: this.acpClient,
+      acpClient: modules.ACP.createZoteroACPClient({ getPreference, setPreference, log: (message, error) => this.log(message, error) }),
       fileSystem: modules.CodexChat.createZoteroFileSystem(),
       log: (message, error) => this.log(message, error)
     });
-    await this.codexChatService.initialize();
+    this.codexChatService = createCodexService();
+    this.codexProbeService = createCodexService();
+    this.acpClient = this.codexProbeService.acp;
+    await this.codexProbeService.initialize();
     this.piChatCache = modules.ChatCache.createZoteroChatCache({
       agentId: "pi", onError: (message, error) => this.log(message, error)
     });
@@ -116,7 +114,7 @@ var SmartPaperTranslatorPlugin = {
     this.opencodeProbeService = createOpenCodeService(null, true);
     await this.opencodeProbeService.initialize();
     this.agentsChatService = new modules.AgentsChat.AgentsChatService({
-      codexService: this.codexChatService, piProbeService: this.piProbeService, createPiService,
+      codexService: this.codexChatService, codexProbeService: this.codexProbeService, piProbeService: this.piProbeService, createPiService,
       opencodeProbeService: this.opencodeProbeService, createOpenCodeService,
       paperRepository: this.paperRepository, getPreference, setPreference
     });
@@ -247,9 +245,11 @@ var SmartPaperTranslatorPlugin = {
       inspectCodexRuntime: () => runCodexAction("检测本地 Codex 失败", async () => {
         const paths = this._codexPaths();
         const runtime = await this._inspectCodex(paths);
+        let adapter;
         if (this.acpClient.getStatus().preparedVersion === modules.Constants.ACP_PACKAGE_VERSION) {
           try {
-            const refreshed = await this.codexChatService.refreshConfigurationCatalog();
+            const refreshed = await this.agentsChatService.refreshAgentCatalog("codex");
+            adapter = refreshed.adapter;
             if (refreshed.cleanupWarning) {
               runtime.lastError = modules.ACP.formatACPError(
                 refreshed.cleanupWarning,
@@ -263,23 +263,22 @@ var SmartPaperTranslatorPlugin = {
         }
         return {
           ...runtime,
-          adapter: this._publicACPStatus(),
+          adapter: this._publicACPStatus(this.acpClient, adapter),
           ...this.codexChatService.getConfigurationCatalog()
         };
       }),
       prepareCodexACP: () => runCodexAction("ACP 准备失败", async () => {
         const runtime = await this._inspectCodex(this._codexPaths());
         if (!runtime.healthy) throw new Error(runtime.lastError || "本地 Node/Codex 检测失败");
-        await this.acpClient.prepare();
-        const refreshed = await this.codexChatService.refreshConfigurationCatalog();
-        const { cleanupWarning, ...catalog } = refreshed;
+        const refreshed = await this.agentsChatService.refreshAgentCatalog("codex", { prepare: true });
+        const { cleanupWarning, adapter, ...catalog } = refreshed;
         if (cleanupWarning) {
           runtime.lastError = modules.ACP.formatACPError(
             cleanupWarning,
             "ACP 临时 session 关闭失败"
           );
         }
-        return { ...runtime, adapter: this._publicACPStatus(), ...catalog };
+        return { ...runtime, adapter: this._publicACPStatus(this.acpClient, adapter), ...catalog };
       }),
       getCodexStatus: () => ({
         paths: this._codexPaths(),
@@ -316,7 +315,7 @@ var SmartPaperTranslatorPlugin = {
           return { paths: this._opencodePaths(), adapter: this._publicACPStatus(this.opencodeProbeService.acp), ...catalog };
         }
         catch (error) {
-          this._setPreference(modules.Constants.PREFS.opencodePreparedVersion, "");
+          if (error.code !== "CATALOG_BUSY") this._setPreference(modules.Constants.PREFS.opencodePreparedVersion, "");
           throw error;
         }
       }),
@@ -382,8 +381,7 @@ var SmartPaperTranslatorPlugin = {
     return { ...runtime, adapter: this._publicACPStatus(this.piProbeService.acp), ...catalog };
   },
 
-  _publicACPStatus(client = this.acpClient) {
-    const status = client.getStatus();
+  _publicACPStatus(client = this.acpClient, status = client.getStatus()) {
     const sanitize = (value) => {
       if (Array.isArray(value)) return value.map(sanitize);
       if (!value || typeof value !== "object") return value;

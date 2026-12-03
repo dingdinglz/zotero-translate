@@ -279,6 +279,16 @@ test("Codex settings enable cached defaults and use model-specific reasoning cho
   assert.match(model.children[0].textContent, /准备或重新检测 ACP/u);
 });
 
+test("preferences never borrow another model's effort from a partial sidebar catalog", () => {
+  const { manager } = loadPreferencesManager();
+  const base = [{ id: "model", currentValue: "a" }, { id: "reasoning_effort", currentValue: "low" }];
+  const catalog = { configOptions: base, configOptionsByModel: {} };
+  assert.equal(manager._catalogOptionsForModel(catalog, "a"), base);
+  assert.equal(manager._catalogOptionsForModel(catalog, ""), base);
+  assert.equal(manager._catalogOptionsForModel(catalog, "b").length, 0);
+  assert.equal(manager._catalogOptionsForModel(catalog, "__proto__").length, 0);
+});
+
 test("explicit runtime inspection refreshes and exposes the persisted configuration catalog", async () => {
   const { plugin, context } = loadMainPlugin();
   let refreshes = 0;
@@ -294,9 +304,9 @@ test("explicit runtime inspection refreshes and exposes the persisted configurat
       healthy: true
     })
   };
-  plugin.codexChatService = {
-    async refreshConfigurationCatalog() { refreshes += 1; return catalog; },
-    getConfigurationCatalog: () => catalog
+  plugin.codexChatService = { getConfigurationCatalog: () => catalog };
+  plugin.agentsChatService = {
+    async refreshAgentCatalog(agent) { assert.equal(agent, "codex"); refreshes += 1; return catalog; }
   };
   plugin.credentials = {};
   plugin.service = {};
@@ -322,8 +332,10 @@ test("configuration close warnings retain selectable options and detailed diagno
       healthy: true
     })
   };
-  plugin.codexChatService = {
-    async refreshConfigurationCatalog() {
+  plugin.codexChatService = { getConfigurationCatalog: () => catalog };
+  plugin.agentsChatService = {
+    async refreshAgentCatalog(agent) {
+      assert.equal(agent, "codex");
       return {
         ...catalog,
         cleanupWarning: {
@@ -332,8 +344,7 @@ test("configuration close warnings retain selectable options and detailed diagno
           details: { cause: "Internal error" }
         }
       };
-    },
-    getConfigurationCatalog: () => catalog
+    }
   };
   plugin.credentials = {};
   plugin.service = {};

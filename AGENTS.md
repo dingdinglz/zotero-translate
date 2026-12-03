@@ -16,8 +16,9 @@
 
 - 插件名称：Smart Paper Translator
 - 插件 ID：`smart-paper-translator@zotero.local`
-- 当前版本：`0.1.70`（正式 Release；全文翻译仍为测试功能，验证边界见下文）
+- 当前本地构建：`0.1.71`（上一正式 Release 为 0.1.70；全文翻译仍为测试功能）
 - 目标平台：macOS Zotero 10.0.4；保留 Zotero 9.0.6 既有支持
+- 0.1.71 增加三 Agent 侧栏新建/重载前刷新模型与按需查询所选模型档位。通过 976 项 JavaScript 测试、静态检查及可复现的 60 文件 XPI 检查；未安装或操控 Zotero、运行真实 Agent、下载适配器或调用模型，未重跑未修改的 Python 工作器测试。
 - 0.1.48 另在本机 Zotero 10.0.6 / Gecko 140.17.0 完成非安装式 XPI 解析和模拟后端的独立分支窗口验证；不代表完整插件/真实 Agent 验证，截图精确版本白名单不变。
 - 0.1.49 历史验证为 392 项自动测试及可复现 XPI；当轮因 AX 权限未完成原生解析/UI 验证。
 - 0.1.50 为全文翻译测试包：通过 461 项 JavaScript 测试与 37 项 Python 离线测试。早期候选包在 Zotero 10.0.6 / Gecko 140.17.0 通过非安装式解析、本地 Python 检测、合成 PDF 预览和 MathML 显示，但 PDF 打印出现 iframe 加载超时；修正内容域 load 事件监听后，原生复测因模态窗口阻塞并按用户要求停止。最终包未完成原生复测，不得宣称中文 PDF 导出、真实附件导入、真实 OXR/DeepSeek 或完整安装流程已验证。候选/最终哈希见技术参考。
@@ -59,6 +60,7 @@
 - Windows 路径支持范围为公共 Node/npx/Agent 候选发现、Codex/Pi npm 启动参数、当前 PDF 附件与 Codex View Image 的盘符路径；不据此宣称完整 Windows Pi/OpenCode 已验证。路径发现补充 `NVM_HOME` / `NVM_SYMLINK`、ProgramFiles 与 APPDATA，Windows PATH 用分号，Unix 用冒号。进入 Gecko PathUtils/IOUtils/Subprocess 前用 `ACP.toNativeAbsolutePath()` 统一盘符/UNC 分隔符，拒绝盘符相对路径、NUL 和不属于当前平台的根路径，不改写已选偏好。PDF 文件须先确认存在；`pdftotext` 按平台探测，路径构造及文件访问异常均须隔离并回退 PDFWorker。OpenCode 的原生启动与模型目录收集继续沿用 main 的实现。
 - Pi 首版验证目标为本机 Pi `0.85.1`，离线启动要求 Pi >= 0.85.1 / Node >= 22.19.0；使用 `PI_ACP_PI_COMMAND` 选择本机 Pi，设置 `PI_OFFLINE=1`、`PI_TELEMETRY=0`、`PI_SKIP_VERSION_CHECK=1`。用初始化响应校验 pi-acp 版本；`model` / `thought_level` 分别映射模型与思考强度，Pi `mode` 不作为权限。扩展交互请求必须保留。
 - Pi `max` 兼容补丁只在插件启动的 Node 进程中生效：`pi-acp-compat.js` 用 Node `module.registerHooks()` 对固定 `pi-acp@0.0.33` 入口做内存转换，先检查包名、版本及 SHA-256；源码不符必须失败，不得修改 npm 缓存、全局 Pi 或静默下载。`get_available_thinking_levels` 是当前模型档位的唯一来源，设置后必须回读 `get_state` 确认；不支持的档位和无效响应必须拒绝，不得补造 `max` 或回退成 `medium`。独立配置探测按模型读取档位，不发送提示词；兼容修订变更只失效 Pi 的选项目录，保留会话与已准备状态。恢复先应用保存的模型再校验思考档位，配置中的中间通知不得覆盖尚未确认的选择。
+- Codex、Pi、OpenCode 侧栏仅在明确「新建会话」或「重新加载」时自动刷新当前 Agent 的模型目录；新建确认后先探测，成功才归档，失败保留会话、媒体和输入草稿并允许重试。只在所选模型需要时读取其思考档位，不全表轮询，不把别的模型档位当作它的能力。探测使用独立连接，不发提示词、不下载或升级。相同 Agent 与运行环境的论文共享最近目录，不共享论文选择、草稿或权限。明确不可用的已选模型须重选，不静默回退。设置页保留完整检测；分支不触发主目录刷新。验证以自动测试和 XPI 静态检查为界，不代表实际 Agent 或 Zotero 验证。
 - Agents 每篇论文记住当前 Agent（默认 Codex）；历史、模型、思考、文字/选区/截图草稿均按论文和 Agent 隔离。切换只加载本地历史，连接、生成、授权和停止期间禁用 Agent/权限切换；截图捕获绑定启动时的 Agent。异步视图回调必须复核附件、Agent 与请求序号。
 - Pi 和 OpenCode 每篇论文懒创建独立 ACP 连接，避免单连接 session 替换或 cwd 混用影响其他论文；无 Reader 引用的空闲连接回收，重新发送用持久 session 恢复。探测连接独立；退出清理所有连接及子进程。
 - 原 Codex 数据在 `codex-acp/` 原路径兼容升级，旧记录缺失 agentId 时视为 Codex，保留 session ID、工作区与图片引用；Pi / OpenCode 分别使用 `pi-acp/` / `opencode-acp/` 独立目录。重建只影响当前 Agent；文字/选区草稿仅内存，截图草稿沿用本机恢复与删除规则。
@@ -153,7 +155,7 @@ zotero-translate/
 │       ├── logic.js                  # 模板、术语、生成/手动智能标签校验、URL 和签名逻辑
 │       ├── credentials.js            # Mozilla Login Manager 密钥存储
 │       ├── cache.js                  # 译文/智能标签持久化、手动标签原子覆盖/冲突保护、术语删除和损坏恢复
-│       ├── chat-cache.js             # 按 Agent 隔离的 session/镜像、旧 Codex 兼容及工作区/媒体生命周期
+│       ├── chat-cache.js             # Agent 目录选项白名单/原子保存与失效回滚、会话镜像/旧 Codex 兼容及工作区/媒体生命周期
 │       ├── pdf-screenshot.js         # Zotero 9.0.6/10.0.4 精确版本桥、原页框选/跨页拆图、PNG 校验与资源保护
 │       ├── api.js                    # OpenAI Chat Completions 客户端、逐请求超时与可选截断拒绝、安全错误映射
 │       ├── service.js                # 翻译/摘要、智能标签生成/本地保存、缓存探测、术语删除及在途失效
@@ -173,8 +175,8 @@ zotero-translate/
 │       ├── pi-acp-compat.js          # 固定 Pi 适配器哈希校验、Node 内存补丁、按模型读取档位与确认 max
 │       ├── opencode-acp.js          # 原生启动、OSC/模型收集、检测与分支临时数据库/能力解析
 │       ├── acp-client.js             # 跨平台路径、npm/原生启动、分支 workdir、Pi 补丁及进程清理
-│       ├── codex-chat.js             # 共用聊天核心、思考模型元数据/回放、PDF/图片、流式限幅、会话/权限/媒体及图表读取
-│       ├── agents-chat.js            # 当前 Agent 偏好、服务路由、Pi/OpenCode 每论文连接/引用与独立探测生命周期
+│       ├── codex-chat.js             # 共用聊天核心、模型目录探测/重选/归档门控、配置与回放、PDF/媒体/图表及流式限幅
+│       ├── agents-chat.js            # Agent 路由、三 Agent 独立目录探测/发布，Pi/OpenCode 每论文连接及引用回收
 │       ├── branch-chat.js            # 有界源回复快照、内存镜像、独立 ACP/临时工作区与关闭清理
 │       ├── math-renderer.js          # KaTeX→MathML、有界不可信输入与安全导入/原始 TeX 回退
 │       ├── mermaid-renderer.js       # Mermaid XUL/HTML sandbox、串行缓存、有界 SVG 校验与数据图片
@@ -219,7 +221,8 @@ zotero-translate/
 │   ├── pi-acp-compat.test.js          # max/能力/确认失败/哈希拒绝；可选现成适配器无提示词验证
 │   ├── opencode-acp.test.js         # 原生参数/认证、OSC/长消息、模型收集握手/取消回收、能力与临时数据清理
 │   ├── acp-client.test.js            # Windows/Unix 原生路径/PATH/NVM/软链接、JSONL、npm/原生准备与清理
-│   ├── agents-chat.test.js           # Agent 切换/偏好、忙碌锁、Pi/OpenCode 每论文连接隔离与探测生命周期
+│   ├── agents-chat.test.js           # Agent 切换/忙碌锁、三 Agent 目录分发与隔离、Pi/OpenCode 每论文连接回收
+│   ├── model-catalog.test.js         # 完整/轻量探测、模型专用档位、能力白名单及路径变化/关闭/写盘失败回滚
 │   ├── codex-chat.test.js            # 三 Agent 配置/恢复、原生 PDF/媒体、UTF-8 输出限幅/幂等迁移、流式与图表隔离
 │   ├── codex-chat-ui.test.js         # Agent/草稿/选择、分支入口/身份与主聊天不变、滚动和安全渲染
 │   ├── branch-chat.test.js            # 三 Agent 分支隔离、内存记录、固定配置/权限、迟到与临时文件清理
@@ -244,8 +247,8 @@ zotero-translate/
 │   ├── build_xpi.py                  # 无依赖、可复现的 XPI 打包器
 │   └── validate_static.py            # 清单、XHTML 和安全边界检查
 └── dist/                             # 生成的交付物（历史XPI保留，下列仅当前/上一版），不是运行时源码
-    ├── smart-paper-translator-0.1.69.xpi         # 上一版原稿Markdown问题定位修复包
-    ├── smart-paper-translator-0.1.70.xpi         # 当前中文PDF默认黑体/可配置字体包
+    ├── smart-paper-translator-0.1.70.xpi         # 上一正式版：中文 PDF 默认黑体/可配置字体
+    ├── smart-paper-translator-0.1.71.xpi         # 当前本地包：三 Agent 侧栏模型列表刷新
     └── SHA256SUMS
 ```
 
