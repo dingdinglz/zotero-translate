@@ -102,22 +102,24 @@ test("bootstrap registers the local branch chrome document and tears it down aft
   await context.startup({ id: Constants.PLUGIN_ID, version: Constants.VERSION, rootURI: "jar:file:///plugin.xpi!/" });
   assert.equal(scripts.some(uri => uri.endsWith("/branch-chat.js")), true);
   assert.equal(scripts.some(uri => uri.endsWith("/branch-chat-ui.js")), true);
+  assert.equal(scripts.some(uri => uri.endsWith("/detached-chat-window.js")), true);
   await context.shutdown();
   assert.deepEqual(events, ["register", "init", "windows", "closed-windows", "destruct"]);
   assert.equal(context.SmartPaperTranslatorChromeHandle, null);
 });
 
-test("main window removal and plugin shutdown also close the independent branch", async () => {
+test("owner removal and shutdown close detached chats and branches before main services", async () => {
   const { plugin } = loadMainPlugin();
   const calls = [];
   const owner = {};
+  plugin.detachedWindows = { closeForWindow: win => calls.push(["detached-window", win]), shutdown: () => calls.push(["detached"]) };
   plugin.branchChatUI = { closeForWindow: async win => calls.push(["window", win]), shutdown: async () => calls.push(["branch"]) };
   plugin.codexChatUI = { shutdown: async () => calls.push(["main-ui"]) };
   plugin.agentsChatService = { shutdown: async () => calls.push(["main-services"]) };
   plugin.initialized = true;
   plugin.removeFromWindow(owner);
   await plugin.shutdown();
-  assert.deepEqual(calls, [["window", owner], ["branch"], ["main-ui"], ["main-services"]]);
+  assert.deepEqual(calls, [["detached-window", owner], ["window", owner], ["detached"], ["branch"], ["main-ui"], ["main-services"]]);
 });
 
 test("branch windows close before an unrelated Reader cleanup failure", async () => {
@@ -128,6 +130,22 @@ test("branch windows close before an unrelated Reader cleanup failure", async ()
   plugin.readerUI = { shutdown: () => { calls.push("reader-error"); throw new Error("reader failure"); } };
   await assert.rejects(plugin.shutdown(), /reader failure/);
   assert.deepEqual(calls, ["branch-closed", "reader-error"]);
+});
+
+test("reader tab changes refresh detached capture availability without closing or rebinding chats", () => {
+  const { plugin, context } = loadMainPlugin();
+  let observer;
+  const refresh = [];
+  context.Zotero.Notifier = { registerObserver(callback, types) {
+    assert.ok(types.includes("tab"));
+    observer = callback;
+    return 17;
+  } };
+  plugin.codexChatUI = { refreshAvailability: options => refresh.push(options.detachedOnly) };
+  plugin._observeItems();
+  for (const event of ["select", "close", "add"]) observer.notify(event, "tab", ["tab-1"]);
+  assert.deepEqual(refresh, [true, true]);
+  assert.equal(plugin.notifierID, 17);
 });
 
 function loadPreferencesManager() {

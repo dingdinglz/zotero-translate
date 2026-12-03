@@ -186,9 +186,214 @@ class Document {
   }
 }
 
+function bindReader(t, body, id = 10) {
+  const original = global.Zotero;
+  t.after(() => { global.Zotero = original; });
+  global.Zotero = { Reader: { getByTabID: tab => tab === `reader-tab-${id}` ? { itemID: id } : null } };
+  body.closest = selector => selector === "item-details" ? { tabID: `reader-tab-${id}` } : null;
+}
+
 function descendants(node) {
   return [node, ...node.children.flatMap(descendants)];
 }
+
+// Implements just the window-manager contract. These tests exercise the real
+// shell, chat state subscription and resource/draft ownership on both surfaces.
+async function mainChatFixture(t) {
+  const original = global.Zotero;
+  const tabs = new Map([["tab-a", 10], ["tab-b", 11]]);
+  global.Zotero = { Reader: { getByTabID: id => tabs.has(id) ? { itemID: tabs.get(id) } : null } };
+  const source = new Document(), child = new Document();
+  for (const doc of [source, child]) doc.defaultView.document = doc;
+  const main = source.body, detached = child.body;
+  main.closestValues = { "item-details": { tabID: "tab-a" } };
+  const focus = [], loads = [], commands = [], releases = [], charts = [], callbacks = new Map();
+  const refs = new Map(), zero = [], active = new Map([[10, "pi"], [11, "codex"]]);
+  let mounted = null, notifySelection;
+  const manager = {
+    has: id => mounted?.id === id,
+    focus(id) { focus.push(id); },
+    open(options) {
+      assert.equal(options.owner, source.defaultView); assert.equal(options.title, "Paper A");
+      assert.equal(options.tabID, "tab-a"); assert.ok(options.isCurrent());
+      const cleanup = options.mount({ win: child.defaultView, doc: child, body: detached });
+      mounted = { cleanup, id: options.attachmentID, onChange: options.onChange };
+      options.onChange(); return true;
+    },
+    close(id) {
+      assert.equal(id, mounted.id);
+      const record = mounted; mounted = null; record.cleanup(); record.onChange();
+    }
+  };
+  const state = (id, agentId) => ({ agentId, attachmentID: id, status: "waiting-approval",
+    paper: { attachmentID: id, storageKey: "1--ABCDEFGH", attachmentKey: "HGFEDCBA", title: id === 10 ? "Paper A" : "Paper B" },
+    adapter: { preparedVersion: "1", requiredVersion: "1" }, configOptions: [{ id: "model", currentValue: "m", options: ["m", "n"] }],
+    pendingInteractions: [{ type: "permission", id: "request", title: "Read file", toolCall: { kind: "read" }, options: [{ name: "Allow once", optionId: "once" }] }],
+    record: { session: { id: `remote-${id}`, localID: `local-${id}`, config: { model: "m" } }, transcript: [
+      { id: "q", role: "user", kind: "message", text: "Question" },
+      { id: "a", role: "agent", kind: "message", status: "complete", text: "Answer" } ] }
+  });
+  const service = {
+    retain(agent, id) { const key = `${agent}:${id}`; refs.set(key, (refs.get(key) || 0) + 1); },
+    release(agent, id) { const key = `${agent}:${id}`; refs.set(key, refs.get(key) - 1); if (!refs.get(key)) zero.push(key); },
+    getActiveAgent: async id => active.get(id),
+    subscribeSelection(fn) { notifySelection = fn; return () => {}; },
+    async setActiveAgent(id, agent) { active.set(id, agent); notifySelection({ attachmentID: id }); },
+    forAgent: (agent, id) => ({
+      subscribe(_id, fn) { if (!callbacks.has(id)) callbacks.set(id, new Set()); callbacks.get(id).add(fn); return () => callbacks.get(id).delete(fn); },
+      async load() { loads.push([id, agent]); return service.readState(id, agent); },
+      async respondPermission(...args) { commands.push([agent, "permission", ...args]); },
+      async cancel(...args) { commands.push([agent, "cancel", ...args]); },
+      async openWorkspace(...args) { commands.push([agent, "workspace", ...args]); },
+      async send(...args) { commands.push([agent, "send", ...args]); await service.pendingSend?.(); },
+      async setSessionConfig(id, key, value, options) { commands.push([agent, key, value, options.isCurrent(), id]); }
+    }), readState: state
+  };
+  const branches = [];
+  const ui = new CodexChatUI({ service, detachedWindows: manager,
+    openBranch: async (...args) => branches.push(args),
+    mermaidRenderer: { releaseWindow(win) { releases.push(win); } },
+    visualizeRenderer: { mount(doc, _card, opts) { charts.push(doc); opts.registerCleanup(() => charts.splice(charts.indexOf(doc), 1)); } }
+  });
+  t.after(async () => { if (mounted) manager.close(mounted.id); await ui.shutdown(); global.Zotero = original; });
+  ui._renderShell({ doc: source, body: main }); await ui._loadView({ body: main });
+  const tick = () => new Promise(r => setImmediate(r));
+  const open = async () => { await ui.views.get(main).elements.detach.dispatchEvent({ type: "click" }); await tick(); };
+  const button = (root, text) => descendants(root).find(n => n.localName === "button" && n.textContent === text);
+  return { source, child, main, detached, state, service, manager, refs, zero, active, ui, charts,
+    button, tick, open, callbacks, focus, loads, commands, releases, tabs, branches };
+}
+
+test("detached chat takes over the pending turn and draft; only it can answer, stop or open a branch", async t => {
+  const f = await mainChatFixture(t);
+  const { ui, main, detached, child, button, commands } = f;
+  const old = ui.views.get(main), staleAllow = button(main, "Allow once");
+  const draft = ui._draftFor(10, true, "pi");
+  draft.question = "Unsent"; draft.selections.push(makeSelection());
+  const staleUpdate = [...f.callbacks.get(10)][0];
+  await f.open();
+  assert.deepEqual(f.loads, [[10, "pi"], [10, "pi"]]);
+  assert.equal(f.callbacks.get(10).size, 1);
+  assert.deepEqual(descendants(main).filter(n => n.localName === "button").map(n => n.textContent), ["定位对话窗口", "移回侧栏"]);
+  assert.ok(!ui.views.has(main)); assert.equal(old.branchButton.parentNode, null);
+  staleAllow.dispatchEvent({ type: "click" }); old.elements.stop.dispatchEvent({ type: "click" });
+  staleUpdate({}); assert.deepEqual(commands, []);
+  const view = ui.views.get(detached);
+  assert.equal(view.elements.input.value, "Unsent"); assert.equal(view.state.record.session.localID, "local-10");
+  assert.equal(view.detachedContext.owner, f.source.defaultView); assert.equal(view.detachedContext.tabID, "tab-a");
+  assert.ok(!view.elements.stop.hidden); assert.equal(view.elements.agent.disabled, true);
+  await button(main, "定位对话窗口").dispatchEvent({ type: "click" }); assert.deepEqual(f.focus, [10]);
+  button(detached, "Allow once").dispatchEvent({ type: "click" }); await view.elements.stop.dispatchEvent({ type: "click" });
+  assert.deepEqual(commands, [["pi", "permission", 10, "request", "once"], ["pi", "cancel", 10]]);
+  const reply = view.elements.messages.children[1].children[1];
+  child.defaultView.getSelection = () => ({ isCollapsed: false, rangeCount: 1, getRangeAt: () => ({ startContainer: reply, endContainer: reply, toString: () => "Answer" }) });
+  ui._updateBranchButton(view); await ui._openSelectedBranch(view);
+  assert.equal(f.branches[0][0], f.source.defaultView); assert.equal(f.branches[0][1].attachmentID, 10);
+  await button(detached, "移回侧栏").dispatchEvent({ type: "click" }); await f.tick();
+  assert.equal(ui.views.get(main).elements.input.value, "Unsent"); assert.equal(ui._draftFor(10, false, "pi"), draft);
+  assert.deepEqual(f.zero, []); assert.equal(f.refs.get("pi:10"), 1); assert.equal(f.callbacks.get(10).size, 1);
+  assert.deepEqual(f.releases, [child.defaultView]); assert.equal(detached.children.length, 0);
+  const before = commands.length; await view.elements.stop.dispatchEvent({ type: "click" }); assert.equal(commands.length, before);
+});
+
+test("detached PDF survives Reader close, A/B switches and reopens; handoff retains the selected Agent", async t => {
+  const f = await mainChatFixture(t);
+  const { ui, main, detached, manager, state, source, service, button } = f;
+  service.readState = (id, agent) => { const s = state(id, agent); s.status = "ready"; s.pendingInteractions = [];
+    s.record.transcript[1].text = '\uE200visualize\uE202{"path":"chart.html"}\uE201'; return s; };
+  await ui._loadView({ body: main }); assert.deepEqual(f.charts, [source]);
+  await f.open(); assert.deepEqual(f.charts, [f.child]);
+  const locate = button(main, "定位对话窗口"), back = button(main, "移回侧栏");
+  main.closestValues["item-details"].tabID = "tab-b";
+  await locate.dispatchEvent({ type: "click" }); await back.dispatchEvent({ type: "click" });
+  assert.deepEqual(f.focus, []); assert.ok(manager.has(10));
+  await ui._loadView({ body: main }); assert.equal(ui.views.get(main).attachmentID, 11);
+  assert.equal(f.charts.length, 2);
+  ui._destroyView(main); f.tabs.delete("tab-a");
+  const view = ui.views.get(detached);
+  await view.elements.workspace.dispatchEvent({ type: "click" });
+  const model = descendants(view.elements.configuration).find(n => n.className === "spt-codex-config-native");
+  model.value = "n"; await model.dispatchEvent({ type: "change" });
+  assert.deepEqual(f.commands, [["pi", "workspace", 10], ["pi", "model", "n", true, 10]]);
+  view.elements.agent.value = "opencode"; await view.elements.agent.dispatchEvent({ type: "change" }); await f.tick();
+  assert.equal(f.loads.filter(([id, agent]) => id === 10 && agent === "opencode").length, 1);
+  f.tabs.set("reopened", 10); main.closestValues["item-details"].tabID = "reopened";
+  ui._renderShell({ doc: source, body: main }); await ui._loadView({ body: main });
+  assert.equal(ui.placeholders.get(main).attachmentID, 10); assert.deepEqual(f.charts, [f.child]);
+  view.elements.input.value = "Pinned draft"; view.elements.input.dispatchEvent({ type: "input" });
+  manager.close(10); await f.tick();
+  assert.equal(ui.views.get(main).agentId, "opencode"); assert.equal(ui.views.get(main).elements.input.value, "Pinned draft");
+  assert.equal(f.refs.get("opencode:10"), 1); assert.ok(!f.zero.includes("opencode:10"));
+  assert.deepEqual(f.charts, [source]);
+});
+
+test("stale open fails closed; failed open keeps the original interactive shell, draft and subscription", async t => {
+  const f = await mainChatFixture(t);
+  const view = f.ui.views.get(f.main);
+  const draft = f.ui._draftFor(10, true, "pi"); draft.question = "Keep this";
+  let pending;
+  f.manager.open = options => { pending = options; options.onChange(); return false; };
+  await f.open();
+  assert.equal(f.ui.views.get(f.main), view); assert.match(view.elements.notices.textContent, /重试/u);
+  assert.deepEqual(f.loads, [[10, "pi"]]); assert.equal(f.callbacks.get(10).size, 1); assert.equal(draft.question, "Keep this");
+  f.source.defaultView.Zotero_Tabs = { selectedID: "tab-b" };
+  assert.equal(pending.isCurrent(), false, "an intact but background Reader cannot complete a late open");
+  f.source.defaultView.Zotero_Tabs.selectedID = "tab-a";
+  f.tabs.set("tab-a", 11);
+  assert.equal(pending.isCurrent(), false);
+  assert.throws(() => pending.mount({ doc: f.child, win: f.child.defaultView, body: f.detached }), /切换/u);
+  await view.elements.workspace.dispatchEvent({ type: "click" }); assert.deepEqual(f.commands, []);
+});
+
+test("a late pinned history result cannot overwrite a live turn or a draft restored while loading", async t => {
+  const f = await mainChatFixture(t);
+  let finish;
+  f.service.readState = () => new Promise(r => { finish = r; });
+  await f.open(); const pinned = f.ui.views.get(f.detached);
+  const draft = f.ui._draftFor(10, true, "pi"); draft.question = "restored"; f.ui._syncDraftViews(10, "pi");
+  const live = f.state(10, "pi"); live.status = "generating";
+  for (const fn of f.callbacks.get(10)) fn(live);
+  assert.equal(pinned.elements.input.value, "restored");
+  finish(f.state(10, "pi")); await f.tick(); assert.equal(pinned.state, live); assert.equal(pinned.elements.input.value, "restored");
+});
+
+for (const rejected of [false, true]) {
+  test(`handoff during ${rejected ? "rejected" : "successful"} send keeps pending screenshots out of next draft`, async t => {
+    const f = await mainChatFixture(t);
+    const sent = makeScreenshot({ id: "sending" }), savedLater = makeScreenshot({ id: "saved-later" }), added = makeScreenshot({ id: "added" });
+    const ready = f.state(10, "pi"); ready.status = "ready"; ready.pendingInteractions = [];
+    for (const fn of f.callbacks.get(10)) fn(ready);
+    const draft = f.ui._draftFor(10, true, "pi"); draft.question = "My question"; draft.screenshots = [sent];
+    f.ui._syncDraftViews(10, "pi");
+    let settle;
+    f.service.pendingSend = () => new Promise((resolve, reject) => { settle = rejected ? () => reject(new Error("Failed")) : resolve; });
+    const pending = f.ui._run(f.main, "send");
+    const busy = f.state(10, "pi"); busy.status = "generating"; busy.record.draft = { screenshots: [sent, savedLater] };
+    f.service.readState = () => busy;
+    for (const fn of f.callbacks.get(10)) fn(busy);
+    await f.open();
+    const next = f.ui._draftFor(10, false, "pi");
+    assert.deepEqual(next.screenshots.map(s => s.id), [savedLater.id]); assert.equal(next.screenshots[0].localURI, savedLater.localURI);
+    next.screenshots.push(added);
+    // The renderer needs the local preview URI, but the ACP-facing send must not get it.
+    assert.equal(f.commands[0][4].screenshots[0].localURI, undefined);
+    settle(); await pending;
+    assert.deepEqual(next.screenshots.map(s => s.id), rejected ? [sent.id, savedLater.id, added.id] : [savedLater.id, added.id]);
+    assert.equal(f.ui.sendingScreenshotIDs.size, 0);
+    assert.equal(next.question, rejected ? "My question" : "");
+    if (rejected) assert.equal(next.screenshots[0].localURI, sent.localURI);
+  });
+}
+
+test("local load error offers retry and detached reattach even when the chat is disabled", async t => {
+  const f = await mainChatFixture(t);
+  f.service.readState = () => { throw new Error("Local history unavailable"); };
+  await f.open(); const pinned = f.ui.views.get(f.detached);
+  assert.equal(pinned.elements.agent.disabled, true); assert.ok(f.button(f.detached, "重试"));
+  f.service.readState = f.state;
+  await f.button(f.detached, "移回侧栏").dispatchEvent({ type: "click" }); await f.tick();
+  assert.equal(f.ui.views.get(f.main).state.record.session.localID, "local-10"); assert.deepEqual(f.zero, []);
+});
 
 function makeSelection({ text = "Selected paper text", pageIndex = 2 } = {}) {
   return {
@@ -561,10 +766,10 @@ test("Codex pane reveal dispatches only to the exact Reader tab's sidenav button
   }
 });
 
-test("sending clears a selection draft on success and restores it intact on failure", async () => {
+test("sending clears a selection draft on success and restores it intact on failure", async t => {
   const doc = new Document();
   const body = doc.createElement("section");
-  body.closestValues = { "item-details": { tabID: "reader-tab-10" } };
+  bindReader(t, body);
   const sent = [];
   let fail = false;
   const ui = new CodexChatUI({
@@ -740,9 +945,11 @@ test("streaming responses defer chart IO and runtime creation until the response
   assert.equal(options.visualizationBudget.remaining, 4);
 });
 
-test("All three agent messages route visualization reads to their local session and dispose on switching", async () => {
+test("All three agent messages route visualization reads to their local session and dispose on switching", async t => {
+  const doc = new Document();
+  bindReader(t, doc.body);
   for (const agentId of ["codex", "pi", "opencode"]) {
-    const doc = new Document(), loads = []; let mounted, disposed = 0;
+    const loads = []; let mounted, disposed = 0;
     const ui = new CodexChatUI({
       service: { forAgent: (agent, id) => { assert.equal(agent, agentId); assert.equal(id, 10); return {
         readVisualization: async (...args) => { loads.push(args); return { html: "<p>test</p>" }; }
@@ -869,8 +1076,9 @@ test("tool and thought rows retain a fixed flex basis in long transcripts", () =
   assert.match(css, /\.spt-codex-event\s+pre[\s\S]*?word-break:\s*break-word/isu);
 });
 
-test("selected transcript nodes survive streaming and final updates until selection clears", () => {
+test("selected transcript nodes survive streaming and final updates until selection clears", t => {
   const doc = new Document();
+  bindReader(t, doc.body);
   const ui = new CodexChatUI({ service: {} });
   ui._renderShell({ doc, body: doc.body });
   const view = ui.views.get(doc.body);
@@ -1503,11 +1711,12 @@ test("thought selection delays collapse but not the terminal state; new turns an
   }
 });
 
-test("copy log action writes the developer report to the clipboard", async () => {
+test("copy log action writes the developer report to the clipboard", async t => {
   const doc = new Document();
   let copied = "";
   doc.defaultView.navigator.clipboard.writeText = async (value) => { copied = value; };
   const body = { ownerDocument: doc };
+  bindReader(t, body);
   const copyLog = new Node("button");
   const ui = new CodexChatUI({
     service: {
@@ -1758,10 +1967,11 @@ test("selection and screenshot drafts use their owning Agent even after a select
   } finally { global.Zotero = original; }
 });
 
-test("delayed screenshot removal updates only its original Agent draft", async () => {
+test("delayed screenshot removal updates only its original Agent draft", async t => {
   let finish;
   const ui = new CodexChatUI({ service: { forAgent: () => ({ deleteScreenshotDrafts: () => new Promise(resolve => { finish = resolve; }) }) } });
   const doc = new Document(), body = doc.createElement("section");
+  bindReader(t, body);
   ui._renderShell({ doc, body });
   const view = ui.views.get(body);
   view.attachmentID = 10; view.agentId = "codex";
@@ -1796,8 +2006,9 @@ test("Agent and Codex access selectors stay locked until cancellation finishes",
   assert.equal(descendants(view.elements.configuration).some(node => node.localName === "select"), false);
 });
 
-test("OpenCode exposes native session modes with full labels and rolls back rejected changes", async () => {
+test("OpenCode exposes native session modes with full labels and rolls back rejected changes", async t => {
   const doc = new Document(), body = doc.createElement("section");
+  bindReader(t, body);
   const changes = [];
   const ui = new CodexChatUI({ service: { forAgent: () => ({ setSessionConfig: async (...args) => { changes.push(args); throw new Error("mode rejected"); } }) } });
   ui._renderShell({ doc, body });

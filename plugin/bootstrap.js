@@ -37,6 +37,7 @@ async function startup({ id, version, rootURI }) {
     "content/reader-ui.js",
     "content/codex-chat-ui.js",
     "content/branch-chat-ui.js",
+    "content/detached-chat-window.js",
     "content/fulltext-markdown.js",
     "content/fulltext-image-network.js",
     "content/fulltext-images.js",

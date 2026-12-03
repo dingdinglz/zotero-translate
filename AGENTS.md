@@ -16,8 +16,9 @@
 
 - 插件名称：Smart Paper Translator
 - 插件 ID：`smart-paper-translator@zotero.local`
-- 当前本地构建：`0.1.71`（上一正式 Release 为 0.1.70；全文翻译仍为测试功能）
+- 当前本地构建：`0.1.72`（上一正式 Release 为 0.1.70；全文翻译仍为测试功能）
 - 目标平台：macOS Zotero 10.0.4；保留 Zotero 9.0.6 既有支持
+- 0.1.72 支持将 Codex/Pi/OpenCode 主对话移到固定论文的独立窗口；新增窗口交接、授权/草稿/截图与生命周期回归。通过 1003 项 JavaScript 测试、静态检查与两次可复现的 63 文件 XPI 检查；使用合成 Chromium 页面核对 720×800、370×600 布局，不代表 Zotero 多屏实测。未安装或操控 Zotero、下载适配器、调用真实 Agent 或重跑未改动的 Python 工作器测试。
 - 0.1.71 增加三 Agent 侧栏新建/重载前刷新模型与按需查询所选模型档位。通过 976 项 JavaScript 测试、静态检查及可复现的 60 文件 XPI 检查；未安装或操控 Zotero、运行真实 Agent、下载适配器或调用模型，未重跑未修改的 Python 工作器测试。
 - 0.1.48 另在本机 Zotero 10.0.6 / Gecko 140.17.0 完成非安装式 XPI 解析和模拟后端的独立分支窗口验证；不代表完整插件/真实 Agent 验证，截图精确版本白名单不变。
 - 0.1.49 历史验证为 392 项自动测试及可复现 XPI；当轮因 AX 权限未完成原生解析/UI 验证。
@@ -61,6 +62,7 @@
 - Pi 首版验证目标为本机 Pi `0.85.1`，离线启动要求 Pi >= 0.85.1 / Node >= 22.19.0；使用 `PI_ACP_PI_COMMAND` 选择本机 Pi，设置 `PI_OFFLINE=1`、`PI_TELEMETRY=0`、`PI_SKIP_VERSION_CHECK=1`。用初始化响应校验 pi-acp 版本；`model` / `thought_level` 分别映射模型与思考强度，Pi `mode` 不作为权限。扩展交互请求必须保留。
 - Pi `max` 兼容补丁只在插件启动的 Node 进程中生效：`pi-acp-compat.js` 用 Node `module.registerHooks()` 对固定 `pi-acp@0.0.33` 入口做内存转换，先检查包名、版本及 SHA-256；源码不符必须失败，不得修改 npm 缓存、全局 Pi 或静默下载。`get_available_thinking_levels` 是当前模型档位的唯一来源，设置后必须回读 `get_state` 确认；不支持的档位和无效响应必须拒绝，不得补造 `max` 或回退成 `medium`。独立配置探测按模型读取档位，不发送提示词；兼容修订变更只失效 Pi 的选项目录，保留会话与已准备状态。恢复先应用保存的模型再校验思考档位，配置中的中间通知不得覆盖尚未确认的选择。
 - Codex、Pi、OpenCode 侧栏仅在明确「新建会话」或「重新加载」时自动刷新当前 Agent 的模型目录；新建确认后先探测，成功才归档，失败保留会话、媒体和输入草稿并允许重试。只在所选模型需要时读取其思考档位，不全表轮询，不把别的模型档位当作它的能力。探测使用独立连接，不发提示词、不下载或升级。相同 Agent 与运行环境的论文共享最近目录，不共享论文选择、草稿或权限。明确不可用的已选模型须重选，不静默回退。设置页保留完整检测；分支不触发主目录刷新。验证以自动测试和 XPI 静态检查为界，不代表实际 Agent 或 Zotero 验证。
+- 主对话的独立窗口不是临时分支：每个经过 Reader 精确验证的 PDF 附件全局最多一个，可多论文并排；普通非模态可缩放窗口由用户摆放，不保存屏幕坐标。固定附件但共用主会话服务、Agent 配置、草稿及授权；分离不连接/发问/刷新模型，打开后侧栏只提供定位和移回，不允许第二个可操作的对话。切换/关闭标签不换论文或关闭聊天；移回或系统关闭不取消生成/授权或切换标签。独立期间从 PDF 加选文与截图只更新相应草稿，不展开侧栏或抢焦点。新增截图须复核活着的精确 Reader。所属主窗口关闭/插件退出回收独立窗口，先清理窗口后注销 chrome 注册。
 - Agents 每篇论文记住当前 Agent（默认 Codex）；历史、模型、思考、文字/选区/截图草稿均按论文和 Agent 隔离。切换只加载本地历史，连接、生成、授权和停止期间禁用 Agent/权限切换；截图捕获绑定启动时的 Agent。异步视图回调必须复核附件、Agent 与请求序号。
 - Pi 和 OpenCode 每篇论文懒创建独立 ACP 连接，避免单连接 session 替换或 cwd 混用影响其他论文；无 Reader 引用的空闲连接回收，重新发送用持久 session 恢复。探测连接独立；退出清理所有连接及子进程。
 - 原 Codex 数据在 `codex-acp/` 原路径兼容升级，旧记录缺失 agentId 时视为 Codex，保留 session ID、工作区与图片引用；Pi / OpenCode 分别使用 `pi-acp/` / `opencode-acp/` 独立目录。重建只影响当前 Agent；文字/选区草稿仅内存，截图草稿沿用本机恢复与删除规则。
@@ -179,10 +181,13 @@ zotero-translate/
 │       ├── agents-chat.js            # Agent 路由、三 Agent 独立目录探测/发布，Pi/OpenCode 每论文连接及引用回收
 │       ├── branch-chat.js            # 有界源回复快照、内存镜像、独立 ACP/临时工作区与关闭清理
 │       ├── math-renderer.js          # KaTeX→MathML、有界不可信输入与安全导入/原始 TeX 回退
-│       ├── mermaid-renderer.js       # Mermaid XUL/HTML sandbox、串行缓存、有界 SVG 校验与数据图片
+│       ├── mermaid-renderer.js       # Mermaid XUL/HTML sandbox、按窗口取消/释放、串行缓存及安全SVG数据图片
 │       ├── visualize-renderer.js     # visualize 标记、Unix/Windows/UNC 工作区逐级校验、双层无网络 iframe、资源/状态与清理
 │       ├── visualize-theme.css       # 隔离图表的本地明暗主题与基础控件样式
-│       ├── codex-chat-ui.js          # Item Pane、单回复选区分支入口、配置/权限、按模型思考展示与共用安全渲染
+│       ├── codex-chat-ui.js          # Item Pane/独立窗口主视图、草稿/权限交接、分支入口与共用安全渲染
+│       ├── detached-chat-window.js   # 按附件去重的主对话窗口宿主、可信文档挂载与关闭清理
+│       ├── detached-chat.xhtml       # 注册的本地主对话窗口，无页面脚本
+│       ├── detached-chat.css         # 可缩放独立窗口中的聊天与滚动布局
 │       ├── codex-chat.css            # Agents 配置/权限、分支按钮、消息选择及公式/媒体/图表样式
 │       ├── branch-chat-ui.js         # 极简分支窗口、后台固定上下文、确认替换、多轮/权限和异步销毁
 │       ├── branch-chat.xhtml         # 运行时 chrome 映射的独立非模态窗口骨架
@@ -206,7 +211,7 @@ zotero-translate/
 │       ├── item-tree.css             # 智能标签列、编辑浮层/原生控件对齐、主题色胶囊与无障碍模式样式
 │       ├── reader-ui.js              # Agents 选区/截图、划线缓存/重译/禁用、工具栏及悬浮面板术语删除/拖拽缩放
 │       ├── reader.css                # Reader 工具栏/截图、Agents 选区、悬浮面板/悬停删除、缩放和划线弹窗样式
-│       ├── main.js                   # 翻译/三Agent/分支/全文任务组装、窗口清理、路径与FilePicker桥接
+│       ├── main.js                   # 翻译/三Agent/主聊天独立窗口/分支/全文任务组装、标签通知、清理与FilePicker桥接
 │       ├── preferences.xhtml         # 翻译/全文Python与OXR/公共ACP环境、路径候选、三Agent与开发者模式
 │       ├── preferences.js            # 设置页路径发现、全文本地依赖检测/PDF字体控件同步、Tab/思考默认项与迟到隔离
 │       └── preferences.css           # 设置页路径组合控件、分段Tab、全文字体说明/窄布局与诊断样式
@@ -226,6 +231,8 @@ zotero-translate/
 │   ├── codex-chat.test.js            # 三 Agent 配置/恢复、原生 PDF/媒体、UTF-8 输出限幅/幂等迁移、流式与图表隔离
 │   ├── codex-chat-ui.test.js         # Agent/草稿/选择、分支入口/身份与主聊天不变、滚动和安全渲染
 │   ├── branch-chat.test.js            # 三 Agent 分支隔离、内存记录、固定配置/权限、迟到与临时文件清理
+│   ├── detached-chat-window.test.js   # 每附件窗口、文档身份、打开/关闭竞态与所属窗口清理
+│   ├── detached-context.test.js       # 分离时选文/截图不抢焦点、复核 Reader 及附件隔离
 │   ├── branch-chat-ui.test.js         # 极简窗口/后台上下文、无自动请求、多轮/替换、关闭与选择延期
 │   ├── math-renderer.test.js         # 公式回归样本、KaTeX 安全选项、MathML 导入过滤与回退
 │   ├── mermaid-renderer.test.js      # Mermaid 上限、固定安全配置、SVG 过滤、延迟加载/串行/缓存与回退
@@ -246,9 +253,10 @@ zotero-translate/
 │   ├── build.sh                      # 完整 XPI 构建与归档检查入口
 │   ├── build_xpi.py                  # 无依赖、可复现的 XPI 打包器
 │   └── validate_static.py            # 清单、XHTML 和安全边界检查
-└── dist/                             # 生成的交付物（历史XPI保留，下列仅当前/上一版），不是运行时源码
+└── dist/                             # 生成的交付物（历史XPI保留，下列列出最近三版），不是运行时源码
     ├── smart-paper-translator-0.1.70.xpi         # 上一正式版：中文 PDF 默认黑体/可配置字体
-    ├── smart-paper-translator-0.1.71.xpi         # 当前本地包：三 Agent 侧栏模型列表刷新
+    ├── smart-paper-translator-0.1.71.xpi         # 三 Agent 侧栏模型列表刷新
+    ├── smart-paper-translator-0.1.72.xpi         # 当前本地包：Agents 主对话独立窗口
     └── SHA256SUMS
 ```
 

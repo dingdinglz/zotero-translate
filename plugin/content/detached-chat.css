@@ -1,0 +1,42 @@
+:root {
+  color-scheme: light dark;
+  background: Canvas;
+  color: CanvasText;
+  font: menu;
+}
+
+#spt-detached-chat-body {
+  margin: 0;
+}
+
+/* Keep the sidebar's controls and interaction styles. Only the document and
+   transcript have a different sizing context in an independent window. */
+#spt-detached-chat-body .spt-codex-chat {
+  --spt-codex-muted: color-mix(in srgb, CanvasText 70%, Canvas);
+  height: 100vh;
+  padding: clamp(8px, 2vw, 16px);
+  overflow-y: auto;
+}
+
+#spt-detached-chat-body .spt-codex-chat > * {
+  flex-shrink: 0;
+}
+
+#spt-detached-chat-body .spt-codex-chat .spt-codex-messages {
+  flex: 1 1 12rem;
+  min-height: clamp(5rem, 15vh, 9rem);
+  max-height: none;
+}
+
+@media (min-width: 36rem) {
+  #spt-detached-chat-body .spt-codex-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+  }
+}
+
+@media (max-height: 40rem) {
+  #spt-detached-chat-body .spt-codex-chat { gap: 6px; }
+}

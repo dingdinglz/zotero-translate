@@ -9,6 +9,10 @@ smart-paper-translator-codex-mermaid-image =
     .alt = Mermaid diagram
 
 smart-paper-translator-agents-selector = Agent
+smart-paper-translator-agents-detach = Open in separate window
+smart-paper-translator-agents-locate = Show chat window
+smart-paper-translator-agents-reattach = Return to sidebar
+smart-paper-translator-agents-detached-notice = This conversation is open in a separate window.
 smart-paper-translator-agents-messages =
     .aria-label = Conversation messages
 smart-paper-translator-agents-access = Access

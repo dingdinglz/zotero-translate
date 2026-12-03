@@ -213,9 +213,17 @@
     timeoutMs = MERMAID_RENDER_TIMEOUT_MS
   } = {}) {
     const states = new Map();
+    const released = new WeakSet();
+    const closedError = () => new Error("Mermaid 窗口已关闭");
+    let stopped = false;
+
+    function assertLive(state) {
+      if (states.get(state.hostWin) !== state) throw closedError();
+    }
 
     function stateFor(doc) {
       const win = doc?.defaultView;
+      if (stopped || win?.closed || released.has(win)) throw closedError();
       const mount = doc?.body || doc?.documentElement;
       if (
         !win || !mount || typeof mount.append !== "function" ||
@@ -247,6 +255,7 @@
     function ensureRenderContext(state) {
       if (state.contextPromise) return state.contextPromise;
       state.contextPromise = Promise.resolve().then(() => {
+        assertLive(state);
         // Flowchart-v3 selects from its global HTML body. Zotero's Item Pane lives
         // in a bodyless XUL document, so retain one inert about:blank HTML document
         // and bind the trusted bundled runtime to it through a dedicated sandbox.
@@ -279,6 +288,7 @@
     async function loadRuntime(state) {
       if (state.runtimePromise) return state.runtimePromise;
       state.runtimePromise = ensureRenderContext(state).then(() => {
+        assertLive(state);
         if (!isLocalRuntimeURI(runtimeURI)) {
           throw new Error("Mermaid 本地运行时路径未配置或不安全");
         }
@@ -303,24 +313,29 @@
       return state.runtimePromise;
     }
 
-    function withTimeout(win, promise) {
+    function withTimeout(state, promise) {
+      const win = state.renderWin;
       const duration = Number(timeoutMs);
-      if (!(duration > 0)) return promise;
       const schedule = typeof win.setTimeout === "function" ? win.setTimeout.bind(win) : setTimeout;
       const cancel = typeof win.clearTimeout === "function" ? win.clearTimeout.bind(win) : clearTimeout;
       let timer;
       return Promise.race([
         promise,
         new Promise((_, reject) => {
-          timer = schedule(() => reject(new Error("Mermaid 渲染超时")), duration);
+          state.cancelRender = () => reject(closedError());
+          if (duration > 0) timer = schedule(() => reject(new Error("Mermaid 渲染超时")), duration);
         })
-      ]).finally(() => cancel(timer));
+      ]).finally(() => {
+        state.cancelRender = null;
+        if (timer != null) cancel(timer);
+      });
     }
 
     async function renderUncached(state, source) {
+      assertLive(state);
       const runtime = await loadRuntime(state);
+      assertLive(state);
       const doc = state.renderDoc;
-      const win = state.renderWin;
       const id = `sptMermaid${state.nextID++}`;
       const staging = doc.createElement("div");
       staging.setAttribute("aria-hidden", "true");
@@ -330,7 +345,8 @@
       );
       doc.body.append(staging);
       try {
-        const result = await withTimeout(win, Promise.resolve(runtime.render(id, source, staging)));
+        const result = await withTimeout(state, Promise.resolve(runtime.render(id, source, staging)));
+        assertLive(state);
         return serializeSVG(doc, result?.svg);
       }
       finally {
@@ -359,22 +375,27 @@
       return task;
     }
 
-    function shutdown() {
-      for (const state of states.values()) {
-        state.cache.clear();
-        try { state.frame?.remove(); }
-        catch (_error) {}
-        state.frame = null;
-        state.renderDoc = null;
-        state.renderWin = null;
-        // Dropping the dedicated sandbox reference is sufficient here; Zotero
-        // 9.0.6 must not be asked to explicitly destroy this sandbox.
-        state.sandbox = null;
-      }
-      states.clear();
+    function releaseWindow(win) {
+      if (!win) return;
+      released.add(win);
+      const state = states.get(win);
+      if (!state) return;
+      states.delete(win);
+      state.cancelRender?.();
+      state.cache.clear();
+      try { state.frame?.remove(); }
+      catch (_error) {}
+      state.frame = state.renderDoc = state.renderWin = null;
+      // Drop the sandbox, never explicitly destroy it on Zotero 9.0.6.
+      state.sandbox = state.runtimePromise = state.contextPromise = null;
     }
 
-    return Object.freeze({ render, shutdown });
+    function shutdown() {
+      stopped = true;
+      for (const win of states.keys()) releaseWindow(win);
+    }
+
+    return Object.freeze({ render, releaseWindow, shutdown });
   }
 
   modules.MermaidRenderer = {

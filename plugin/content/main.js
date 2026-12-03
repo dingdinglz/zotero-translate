@@ -125,8 +125,12 @@ var SmartPaperTranslatorPlugin = {
         context, getPreference, catalog: context.configurationCatalog
       })
     });
+    this.detachedWindows = new modules.DetachedChatWindow.DetachedChatWindow({
+      log: (message, error) => this.log(message, error)
+    });
     this.codexChatUI = new modules.CodexChatUI.CodexChatUI({
       service: this.agentsChatService,
+      detachedWindows: this.detachedWindows,
       openBranch: (win, context) => this.branchChatUI.open(win, context),
       isScreenshotPending: (attachmentID) => this.readerUI.isScreenshotPending(attachmentID),
       stylesheetText: codexChatStylesheet,
@@ -456,6 +460,9 @@ var SmartPaperTranslatorPlugin = {
     this.notifierID = Zotero.Notifier.registerObserver(
       {
         notify: (event, type, ids) => {
+          if (type === "tab" && (event === "select" || event === "close")) {
+            this.codexChatUI?.refreshAvailability({ detachedOnly: true });
+          }
           if (type !== "item") return;
           if (["add", "delete", "trash", "restore"].includes(event)) this.itemTreeUI?.invalidateTagResults();
           if (event !== "modify") return;
@@ -464,7 +471,7 @@ var SmartPaperTranslatorPlugin = {
           this.itemTreeUI?.invalidateModifiedItems(flattened);
         }
       },
-      ["item"],
+      ["item", "tab"],
       this.id
     );
   },
@@ -496,6 +503,7 @@ var SmartPaperTranslatorPlugin = {
   },
 
   removeFromWindow(win) {
+    this.detachedWindows?.closeForWindow(win);
     void this.branchChatUI?.closeForWindow(win).catch(() => this.log("Temporary branch cleanup failed"));
     void this.fulltextUI?.closeForWindow(win).catch(() => this.log("Fulltext window cleanup failed"));
     const state = this.windowStates.get(win);
@@ -522,6 +530,7 @@ var SmartPaperTranslatorPlugin = {
     this.preferenceRefreshTimer = null;
     // Close chrome child windows before unrelated UI cleanup can fail and the
     // bootstrap finally block unregisters their local resource mapping.
+    this.detachedWindows?.shutdown();
     await this.branchChatUI?.shutdown().catch(() => this.log("Temporary branch shutdown failed"));
     await this.fulltextUI?.shutdown().catch(() => this.log("Fulltext window shutdown failed"));
     await this.fulltextRuntime?.shutdown().catch(() => this.log("Fulltext runtime shutdown failed"));

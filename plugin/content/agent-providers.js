@@ -69,6 +69,7 @@
     selection: ["把选中文本及其 PDF 位置加入当前论文的 Agents 草稿", "Add selected text and its PDF position to this paper's Agents draft"],
     manual: ["已加入草稿；请手动打开右侧 Agents 对话", "Added to draft. Open Agents in the sidebar to continue."],
     added: ["已加入右侧 Agents 对话草稿", "Added to the Agents draft"],
+    detachedDraft: ["已加入此 PDF 的 Agents 草稿", "Added to this PDF’s Agents draft"],
     failed: ["无法添加到 Agents 对话", "Could not add to the Agents draft"],
     screenshot: ["截取 PDF 原页区域到 Agents 草稿", "Capture a PDF page region to the Agents draft"],
     cancelScreenshot: ["取消 PDF 截图", "Cancel PDF capture"]

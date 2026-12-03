@@ -9,6 +9,10 @@ smart-paper-translator-codex-mermaid-image =
     .alt = Mermaid 图表
 
 smart-paper-translator-agents-selector = Agent
+smart-paper-translator-agents-detach = 独立窗口
+smart-paper-translator-agents-locate = 定位对话窗口
+smart-paper-translator-agents-reattach = 移回侧栏
+smart-paper-translator-agents-detached-notice = 此对话已在独立窗口中打开。
 smart-paper-translator-agents-messages =
     .aria-label = 对话消息
 smart-paper-translator-agents-access = 权限

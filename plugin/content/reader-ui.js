@@ -1424,9 +1424,8 @@
           });
           if (reader.itemID !== itemID) return;
           button.textContent = result?.added === false ? "已在草稿中" : "已添加";
-          status.textContent = result?.revealed === false
-            ? Agents.readerText("manual")
-            : Agents.readerText("added");
+          const destination = result?.detached ? "detachedDraft" : result?.revealed === false ? "manual" : "added";
+          status.textContent = Agents.readerText(destination);
         }
         catch (error) {
           if (reader.itemID !== itemID) return;

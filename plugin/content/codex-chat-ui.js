@@ -45,12 +45,14 @@
   }
 
   function resolveReaderAttachmentID(body, zotero = global.Zotero) {
-    const details = body?.closest?.("item-details");
-    const tabID = details?.tabID || details?.dataset?.tabId;
-    if (!tabID || typeof zotero?.Reader?.getByTabID !== "function") return null;
-    const reader = zotero.Reader.getByTabID(tabID);
-    const attachmentID = Number(reader?.itemID);
-    return Number.isSafeInteger(attachmentID) && attachmentID > 0 ? attachmentID : null;
+    try {
+      const details = body?.closest?.("item-details");
+      const tabID = details?.tabID || details?.dataset?.tabId;
+      if (!tabID || typeof zotero?.Reader?.getByTabID !== "function") return null;
+      const attachmentID = Number(zotero.Reader.getByTabID(tabID)?.itemID);
+      return Number.isSafeInteger(attachmentID) && attachmentID > 0 ? attachmentID : null;
+    }
+    catch (_error) { return null; } // A closing Reader no longer identifies a PDF.
   }
 
   function selectionPageLabel(selection) {
@@ -58,6 +60,10 @@
     const firstPage = location.pageLabel || location.pageNumber || "?";
     if (!location.nextPage) return `第 ${firstPage} 页`;
     return `第 ${firstPage}–${location.nextPage.pageNumber} 页`;
+  }
+
+  function normalizeDraftScreenshots(screenshots) {
+    return Array.isArray(screenshots) ? screenshots.map(PDFScreenshot.normalizeStoredScreenshot).filter(Boolean) : [];
   }
 
   function screenshotPageLabel(screenshot) {
@@ -479,8 +485,9 @@
     };
 
     const renderPromise = Promise.resolve()
-      .then(() => renderer.render(doc, value))
+      .then(() => options.renderCurrent?.() === false ? null : renderer.render(doc, value))
       .then((result) => {
+        if (options.renderCurrent?.() === false) return null;
         if (!result?.dataURI || failed) throw new Error("Mermaid 渲染结果不可用");
         const image = doc.createElement("img");
         image.className = "spt-codex-mermaid-image";
@@ -502,7 +509,7 @@
         return result;
       })
       .catch((error) => {
-        showFallback(error);
+        if (options.renderCurrent?.() !== false) showFallback(error);
         return null;
       });
     wrapper.mermaidRenderPromise = renderPromise;
@@ -1314,6 +1321,7 @@
       canStartScreenshotCapture,
       isScreenshotPending,
       openBranch,
+      detachedWindows,
       log
     } = {}) {
       this.service = service;
@@ -1327,18 +1335,56 @@
       this.canStartScreenshotCapture = canStartScreenshotCapture;
       this.isScreenshotPending = isScreenshotPending;
       this.openBranch = openBranch;
+      this.detachedWindows = detachedWindows;
+      this.placeholders = new Map();
       this.log = log || (() => {});
       this.pluginID = null;
       this.paneID = null;
       this.views = new Map();
       this.drafts = new Map();
+      this.sendingScreenshotIDs = new Map();
       this.pendingDraftFocus = new Set();
       this.windowCleanups = new Map();
       this.selectionCleanup = service?.subscribeSelection?.(({ attachmentID }) => {
         for (const view of this.views.values()) {
-          if (resolveReaderAttachmentID(view.body) === attachmentID) void this._loadView({ body: view.body });
+          if (this._viewAttachment(view) === attachmentID) void this._loadView({ body: view.body });
         }
       });
+    }
+
+    // A pinned binding comes only from the manager's trusted mount callback,
+    // never from Item Pane props, DOM attributes or the currently selected tab.
+    _viewAttachment(view) {
+      if (view.body.isConnected === false || (view.mainShell && view.root.parentNode !== view.body)) return null;
+      const pin = view.detachedContext;
+      if (pin) return !pin.owner.closed && !pin.win.closed && pin.win.document === view.body.ownerDocument
+        ? pin.attachmentID : null;
+      if (view.body.ownerDocument?.defaultView?.closed) return null;
+      const id = resolveReaderAttachmentID(view.body);
+      return id && !this.detachedWindows?.has(id) ? id : null;
+    }
+
+    _canAct(view) {
+      return Boolean(view && this.views.get(view.body) === view && !view.loading &&
+        view.attachmentID && this._viewAttachment(view) === view.attachmentID &&
+        (!view.detachedContext || this.detachedWindows.has(view.attachmentID)));
+    }
+
+    _bindingGuard(view) {
+      const { requestSerial, attachmentID, agentId } = view;
+      const localID = view.state?.record?.session?.localID;
+      // The temporary branch renderer has its own lifecycle, not a Reader.
+      return () => view.requestSerial === requestSerial && view.attachmentID === attachmentID &&
+        view.agentId === agentId && view.state?.record?.session?.localID === localID &&
+        (!view.mainShell || this._canAct(view));
+    }
+
+    _setLease(holder, agentId, attachmentID) {
+      const old = holder.lease;
+      if (old?.agentId === agentId && old?.attachmentID === attachmentID) return;
+      if (attachmentID) this.service?.retain?.(agentId, attachmentID);
+      holder.lease = attachmentID ? { agentId, attachmentID } : null;
+      if (old) this.service?.release?.(old.agentId, old.attachmentID);
     }
 
     _agentService(attachmentID, agentId = "codex") {
@@ -1437,9 +1483,12 @@
 
     _focusDraftInput(view) {
       const details = view?.body?.closest?.("item-details");
-      const key = this._draftFocusKey(details?.tabID, view?.attachmentID);
-      if (!this.pendingDraftFocus.has(key)) return false;
-      this.pendingDraftFocus.delete(key);
+      const tabID = view?.detachedContext?.tabID || details?.tabID;
+      const attachmentID = view?.attachmentID;
+      const key = this._draftFocusKey(tabID, attachmentID);
+      if (!this.pendingDraftFocus.delete(key)) return false;
+      if (view.detachedContext || this.detachedWindows?.has(attachmentID) ||
+        !this.canAddSelectionContext({ tabID, attachmentID })) return false;
       view.elements.input.focus?.();
       return true;
     }
@@ -1451,7 +1500,8 @@
         screenshots: []
       };
       for (const view of this.views.values()) {
-        if (view.attachmentID !== attachmentID || (view.agentId || "codex") !== agentId) continue;
+        if (view.attachmentID !== attachmentID || (view.agentId || "codex") !== agentId ||
+          (view.mainShell && !this._canAct(view))) continue;
         if (view.elements.input.value !== draft.question) {
           view.elements.input.value = draft.question;
         }
@@ -1460,14 +1510,31 @@
       }
     }
 
+    _trackSendingScreenshots(draftKey, screenshots) {
+      if (!screenshots.length) return () => {};
+      // The service keeps the on-disk screenshot draft until its ACP prompt
+      // settles. A view handoff must not copy those images into the next turn.
+      const counts = this.sendingScreenshotIDs.get(draftKey) || new Map();
+      this.sendingScreenshotIDs.set(draftKey, counts);
+      for (const { id } of screenshots) counts.set(id, (counts.get(id) || 0) + 1);
+      return () => {
+        for (const { id } of screenshots) {
+          const remaining = counts.get(id) - 1;
+          if (remaining) counts.set(id, remaining); else counts.delete(id);
+        }
+        if (!counts.size && this.sendingScreenshotIDs.get(draftKey) === counts) this.sendingScreenshotIDs.delete(draftKey);
+      };
+    }
+
     _restoreScreenshotDrafts(attachmentID, state, agentId = "codex") {
-      const persisted = CodexChat.normalizeStoredScreenshots(state?.record?.draft?.screenshots);
+      const persisted = normalizeDraftScreenshots(state?.record?.draft?.screenshots);
       if (!persisted.length) return false;
       const draft = this._draftFor(attachmentID, true, agentId);
       const known = new Set(draft.screenshots.map((screenshot) => screenshot.id));
       let changed = false;
+      const pending = this.sendingScreenshotIDs.get(this._draftKey(attachmentID, agentId));
       for (const screenshot of persisted) {
-        if (known.has(screenshot.id)) continue;
+        if (known.has(screenshot.id) || pending?.has(screenshot.id)) continue;
         draft.screenshots.push(screenshot);
         known.add(screenshot.id);
         changed = true;
@@ -1481,6 +1548,7 @@
       if (!this.canAddSelectionContext({ tabID, attachmentID: normalizedAttachmentID })) {
         throw new Error("无法精确匹配当前 Reader PDF，未添加选区");
       }
+      const wasDetached = this.detachedWindows?.has(normalizedAttachmentID);
       const agentId = await this.service?.getActiveAgent?.(normalizedAttachmentID) || "codex";
       if (!this.canAddSelectionContext({ tabID, attachmentID: normalizedAttachmentID })) throw new Error("Reader changed");
       const normalizedSelection = CodexChat.normalizeSelectionContext(selection);
@@ -1493,6 +1561,10 @@
       if (added) draft.selections.push(normalizedSelection);
       this._syncDraftViews(normalizedAttachmentID, agentId);
       const focusKey = this._draftFocusKey(tabID, normalizedAttachmentID);
+      if (wasDetached || this.detachedWindows?.has(normalizedAttachmentID)) {
+        this.pendingDraftFocus.delete(focusKey);
+        return { added, revealed: false, detached: true };
+      }
       this.pendingDraftFocus.add(focusKey);
       const revealed = await this._revealCodexPane(tabID).catch((error) => {
         this.log("展开 Codex Item Pane 失败", error);
@@ -1517,35 +1589,51 @@
       if (!Array.isArray(captures) || !captures.length) {
         throw new Error("没有可加入 Agents 草稿的 PDF 截图");
       }
+      const wasDetached = this.detachedWindows?.has(normalizedAttachmentID);
       agentId ||= await this.service?.getActiveAgent?.(normalizedAttachmentID) || "codex";
       Agents.getProvider(agentId);
       if (!this.canAddScreenshotContext({ tabID, attachmentID: normalizedAttachmentID })) throw new Error("Reader changed");
       const service = this._agentService(normalizedAttachmentID, agentId);
       const draft = this._draftFor(normalizedAttachmentID, true, agentId);
-      const oldIndex = replaceScreenshotID
-        ? draft.screenshots.findIndex((screenshot) => screenshot.id === replaceScreenshotID)
-        : -1;
-      if (replaceScreenshotID && oldIndex < 0) {
+      const previous = replaceScreenshotID && draft.screenshots.find(s => s.id === replaceScreenshotID);
+      if (replaceScreenshotID && !previous) {
         throw new Error("待重新框选的截图已不在当前草稿中");
       }
       const stored = await service.saveScreenshotDrafts(normalizedAttachmentID, captures);
-      if (replaceScreenshotID) {
-        const previous = draft.screenshots[oldIndex];
+      const storedIDs = new Set(stored.map(s => s.id));
+      if (previous) {
         try {
           await service.deleteScreenshotDrafts(normalizedAttachmentID, [previous]);
         }
         catch (error) {
-          await service.deleteScreenshotDrafts(normalizedAttachmentID, stored)
-            .catch((cleanupError) => this.log("清理未采用的 PDF 截图失败", cleanupError));
+          await service.deleteScreenshotDrafts(normalizedAttachmentID, stored).then(() => {
+            const current = this._draftFor(normalizedAttachmentID, false, agentId);
+            if (current) current.screenshots = current.screenshots.filter(s => !storedIDs.has(s.id));
+            this._syncDraftViews(normalizedAttachmentID, agentId);
+          }).catch((cleanupError) => this.log("清理未采用的 PDF 截图失败", cleanupError));
           throw error;
         }
-        draft.screenshots.splice(oldIndex, 1, ...stored);
       }
-      else {
-        draft.screenshots.push(...stored);
-      }
+      // A newly mounted view can already have restored these IDs from the
+      // persisted snapshot. Merge into the current draft, not an old array/index.
+      const currentDraft = this._draftFor(normalizedAttachmentID, true, agentId);
+      const images = currentDraft.screenshots.filter(s => !storedIDs.has(s.id));
+      const position = previous ? images.findIndex(s => s.id === previous.id) : -1;
+      if (position >= 0) images.splice(position, 1, ...stored);
+      else images.push(...stored);
+      currentDraft.screenshots = images;
       this._syncDraftViews(normalizedAttachmentID, agentId);
       const focusKey = this._draftFocusKey(tabID, normalizedAttachmentID);
+      if (wasDetached || this.detachedWindows?.has(normalizedAttachmentID)) {
+        this.pendingDraftFocus.delete(focusKey);
+        return { added: stored.length, revealed: false, detached: true };
+      }
+      // The files already belong to this attachment. Do not reveal a tab that
+      // closed or changed papers while its screenshots were being saved.
+      if (!this.canAddScreenshotContext({ tabID, attachmentID: normalizedAttachmentID })) {
+        this.pendingDraftFocus.delete(focusKey);
+        return { added: stored.length, revealed: false };
+      }
       this.pendingDraftFocus.add(focusKey);
       const revealed = await this._revealCodexPane(tabID).catch((error) => {
         this.log("展开 Codex Item Pane 失败", error);
@@ -1557,36 +1645,47 @@
     }
 
     _screenshotRequestContext(view, replaceScreenshotID = null) {
-      const details = view?.body?.closest?.("item-details");
-      return {
-        tabID: details?.tabID,
-        attachmentID: view?.attachmentID,
-        agentId: view?.agentId || "codex",
-        replaceScreenshotID
-      };
+      const attachmentID = view?.attachmentID;
+      const detached = view?.detachedContext;
+      let tabID;
+      if (detached) {
+        if (!this.detachedWindows?.has(attachmentID) || detached.attachmentID !== attachmentID ||
+          this.views.get(view.body) !== view || view.body.ownerDocument?.defaultView?.closed ||
+          !detached.owner || detached.owner.closed) return null;
+        // The original tab may have closed and the same PDF may be reopened.
+        // Only the owner's selected Reader can be used, never another window
+        // or the original tab ID cached at detach time.
+        tabID = detached.owner.Zotero_Tabs?.selectedID;
+      }
+      else {
+        if (this.detachedWindows?.has(attachmentID)) return null;
+        tabID = view?.body?.closest?.("item-details")?.tabID;
+      }
+      if (!tabID || !attachmentID) return null;
+      return { tabID, attachmentID, agentId: view.agentId || "codex", replaceScreenshotID };
     }
 
-    _canRequestScreenshot(view) {
-      const context = this._screenshotRequestContext(view);
-      if (!context.tabID || !context.attachmentID) return false;
-      if (!this.canAddScreenshotContext(context)) return false;
-      if (typeof this.canStartScreenshotCapture !== "function") return false;
-      try { return Boolean(this.canStartScreenshotCapture(context)); }
+    _canRequestScreenshot(view, context = this._screenshotRequestContext(view)) {
+      try {
+        return Boolean(context && this.canAddScreenshotContext(context) &&
+          this.canStartScreenshotCapture?.(context));
+      }
       catch (_error) { return false; }
     }
 
     async _requestScreenshot(view, replaceScreenshotID = null) {
-      if (typeof this.requestScreenshotCapture !== "function" || !this._canRequestScreenshot(view)) {
+      const context = this._screenshotRequestContext(view, replaceScreenshotID);
+      if (typeof this.requestScreenshotCapture !== "function" || !this._canRequestScreenshot(view, context)) {
         throw new Error("当前 Reader 无法启动 PDF 原页截图");
       }
-      return this.requestScreenshotCapture(
-        this._screenshotRequestContext(view, replaceScreenshotID)
-      );
+      return this.requestScreenshotCapture(context);
     }
 
     _externalLinkOptions(view) {
+      const current = this._bindingGuard(view);
       return {
-        onExternalLink: (url) => openExternalURL(url),
+        renderCurrent: current,
+        onExternalLink: (url) => current() && openExternalURL(url),
         onExternalLinkError: (error) => {
           const message = error?.message || "无法在系统浏览器中打开链接";
           if (view?.elements?.notices) view.elements.notices.textContent = message;
@@ -1638,7 +1737,7 @@
       style.textContent = this.stylesheetText;
       win.document.documentElement.append(style);
       const cleanup = () => {
-        for (const view of [...this.views.values()]) {
+        for (const view of [...this.views.values(), ...this.placeholders.values()]) {
           if (view.body.ownerDocument?.defaultView === win) this._destroyView(view.body);
         }
         style.remove();
@@ -1659,17 +1758,23 @@
       doc.documentElement.append(style);
     }
 
-    _destroyView(body) {
+    _destroyView(body, successor = null) {
+      const placeholder = this.placeholders.get(body);
       const view = this.views.get(body);
-      if (!view) return;
-      ++view.requestSerial;
+      const holder = placeholder || view;
+      if (!holder) return;
+      if (placeholder) this.placeholders.delete(body);
+      else { this.views.delete(body); ++view.requestSerial; }
+      // Transfer the reference before teardown. A moment at zero can stop a
+      // healthy Pi/OpenCode connection during the view handoff.
+      if (successor) { successor.lease = holder.lease; holder.lease = null; }
+      this._setLease(holder, null, null);
+      if (placeholder) return;
       for (const cleanup of view.visualizationCleanups || []) cleanup();
       view.visualizationCleanups = [];
-      this.service?.release?.(view.agentId, view.attachmentID);
       view.closeImageLightbox?.();
       view.unsubscribe?.();
       for (const cleanup of view.cleanups) cleanup();
-      this.views.delete(body);
     }
 
     _openImageLightbox(view, image) {
@@ -1774,7 +1879,7 @@
       view.branchSelection = null;
       button.hidden = true;
       if (!selected || this.views.get(view.body) !== view || !view.state ||
-        view.renderedTranscriptKey !== identity || resolveReaderAttachmentID(view.body) !== view.attachmentID) return;
+        view.renderedTranscriptKey !== identity || !this._canAct(view)) return;
       try {
         // Validate status/turn now; the same checks run again on activation.
         BranchChat.contextFromTranscript(view.state, selected.entryKey, selected.text);
@@ -1791,7 +1896,7 @@
     async _openSelectedBranch(view) {
       const saved = view.branchSelection;
       if (!saved || !this.openBranch || view.branchOpening || this.views.get(view.body) !== view ||
-        this._branchIdentity(view) !== saved.identity || resolveReaderAttachmentID(view.body) !== view.attachmentID) return;
+        this._branchIdentity(view) !== saved.identity || !this._canAct(view)) return;
       view.branchOpening = true;
       view.branchButton.disabled = true;
       try {
@@ -1799,7 +1904,7 @@
         const service = this._agentService(view.attachmentID, view.agentId);
         // Copy the capability catalog, not a live service/connection. It is never prompt data.
         context.configurationCatalog = service.configurationCatalog ? JSON.parse(JSON.stringify(service.configurationCatalog)) : null;
-        await this.openBranch(view.body.ownerDocument.defaultView, context);
+        await this.openBranch(view.detachedContext?.owner || view.body.ownerDocument.defaultView, context);
       }
       catch (error) {
         if (this.views.get(view.body) === view && this._branchIdentity(view) === saved.identity) {
@@ -1815,11 +1920,121 @@
       }
     }
 
-    _renderShell({ doc, body, setSectionSummary }) {
-      this._destroyView(body);
+    _showPlaceholder({ doc, body, setSectionSummary }, attachmentID) {
+      const holder = { body, attachmentID, setSectionSummary };
+      this._destroyView(body, holder);
+      if (holder.lease && holder.lease.attachmentID !== attachmentID) this._setLease(holder, null, null);
+      this.placeholders.set(body, holder);
+      const current = () => this.placeholders.get(body) === holder && root.parentNode === body &&
+        body.isConnected !== false && !doc.defaultView.closed &&
+        resolveReaderAttachmentID(body) === attachmentID && this.detachedWindows.has(attachmentID);
+      const root = doc.createElement("div");
+      root.className = "spt-codex-chat spt-codex-detached-placeholder";
+      const notice = doc.createElement("p");
+      notice.setAttribute("role", "status");
+      setLocalizedText(notice, "smart-paper-translator-agents-detached-notice", "此对话已在独立窗口中打开。");
+      const actions = doc.createElement("div");
+      actions.className = "spt-codex-toolbar-actions";
+      for (const [action, key, label] of [["focus", "locate", "定位对话窗口"], ["close", "reattach", "移回侧栏"]]) {
+        const button = makeButton(doc, label, async () => {
+          if (!current()) return;
+          try { await this.detachedWindows[action](attachmentID); }
+          catch (error) { if (current()) notice.textContent = error.message; }
+        });
+        setLocalizedText(button, `smart-paper-translator-agents-${key}`, label);
+        actions.append(button);
+      }
+      root.append(notice, actions);
+      body.replaceChildren(root);
+      setSectionSummary?.("");
+    }
+
+    _syncDetachedSidebars(attachmentID) {
+      if (this.detachedWindows.stopped) return;
+      for (const view of [...this.views.values(), ...this.placeholders.values()]) {
+        if (view.detachedContext || view.body.ownerDocument.defaultView.closed) continue;
+        const id = resolveReaderAttachmentID(view.body);
+        const wasPlaceholder = this.placeholders.has(view.body);
+        if ((id === attachmentID || view.attachmentID === attachmentID) &&
+          (wasPlaceholder !== Boolean(id && this.detachedWindows.has(id)) ||
+           (view.attachmentID && id !== view.attachmentID))) void this._loadView({ body: view.body });
+      }
+    }
+
+    async _detach(view) {
+      if (!this.detachedWindows || view.detachedContext || !this._canAct(view)) return;
+      const { attachmentID, requestSerial, agentId } = view;
+      const localID = view.state?.record?.session?.localID;
+      const owner = view.body.ownerDocument.defaultView;
+      const readerTab = () => {
+        const details = view.body.closest("item-details");
+        return details?.tabID || details?.dataset?.tabId;
+      };
+      const tabID = readerTab();
+      const isCurrent = () => this._canAct(view) && view.requestSerial === requestSerial &&
+        view.state?.record?.session?.localID === localID && view.agentId === agentId && readerTab() === tabID &&
+        (!owner.Zotero_Tabs || owner.Zotero_Tabs.selectedID === tabID);
+      try {
+        const opened = await this.detachedWindows.open({ owner, attachmentID, tabID,
+          title: view.state?.paper?.title || "PDF", isCurrent,
+          mount: target => {
+            if (!isCurrent()) throw new Error("Reader 已切换，未打开对话窗口。");
+            return this._mountDetached({ owner, attachmentID, tabID }, agentId, target);
+          },
+          onChange: this._syncDetachedSidebars.bind(this, attachmentID)
+        });
+        if (opened === false && isCurrent()) view.elements.notices.textContent = "未能打开独立窗口。请重试；当前对话和草稿未变更。";
+      }
+      catch (error) { if (isCurrent()) view.elements.notices.textContent = error.message || "无法打开对话窗口。"; }
+    }
+
+    _mountDetached(pin, agentId, { win, doc, body }) {
+      if (win.closed || win.document !== doc || body.ownerDocument !== doc) throw new Error("无法绑定对话窗口。");
+      const cleanup = () => {
+        const pinned = this.views.get(body);
+        try {
+          // Reopened sidebars may have no lease; the active Agent may also
+          // have changed. Restore those references before releasing this one.
+          for (const holder of this.placeholders.values()) {
+            if (!this.detachedWindows.stopped && pinned?.lease && !holder.body.ownerDocument.defaultView.closed &&
+              resolveReaderAttachmentID(holder.body) === pin.attachmentID) {
+              this._setLease(holder, pinned.lease.agentId, pin.attachmentID);
+            }
+          }
+        }
+        finally {
+          try { this._destroyView(body); body.replaceChildren(); }
+          finally { this.mermaidRenderer?.releaseWindow?.(win); }
+        }
+      };
+      try {
+        ensureCodexLocalization(win);
+        this._renderShell({ doc, body }, Object.freeze({ ...pin, win }));
+        const pinned = this.views.get(body);
+        this._setLease(pinned, agentId, pin.attachmentID);
+        // has() becomes true only after mount returns; an immediate close must
+        // not start even a local history load.
+        void Promise.resolve().then(() => {
+          if (this.views.get(body) === pinned && this.detachedWindows.has(pin.attachmentID)) return this._loadView({ body });
+        }).catch(error => this.log("Detached chat load failed", error));
+      }
+      catch (error) { cleanup(); throw error; }
+      return cleanup;
+    }
+
+    _renderShell({ doc, body, setSectionSummary }, detachedContext = null) {
+      const attachmentID = !detachedContext && resolveReaderAttachmentID(body);
+      if (attachmentID && this.detachedWindows?.has(attachmentID)) {
+        this._showPlaceholder({ doc, body, setSectionSummary }, attachmentID);
+        return;
+      }
+      const successor = {};
+      this._destroyView(body, successor);
+      if (successor.lease && successor.lease.attachmentID !== attachmentID) this._setLease(successor, null, null);
       body.replaceChildren();
       const root = doc.createElement("div");
-      root.className = "spt-codex-chat";
+      root.className = detachedContext ? "spt-codex-chat spt-detached-chat" : "spt-codex-chat";
+      const act = action => this._canAct(view) && this._run(body, action);
       const agentLabel = doc.createElement("label");
       agentLabel.className = "spt-agents-selector";
       const agentTitle = doc.createElement("span");
@@ -1833,7 +2048,7 @@
         agent.append(option);
       }
       agent.value = "codex";
-      agent.addEventListener("change", () => this._switchAgent(body, agent.value));
+      agent.addEventListener("change", () => this._canAct(view) && this._switchAgent(body, agent.value));
       agentLabel.append(agentTitle, agent);
       const toolbar = doc.createElement("div");
       toolbar.className = "spt-codex-toolbar";
@@ -1848,15 +2063,30 @@
       statusGroup.append(statusDot, status);
       const toolbarActions = doc.createElement("div");
       toolbarActions.className = "spt-codex-toolbar-actions";
-      const reload = makeButton(doc, "重新加载", () => this._run(body, "reload"), "spt-codex-button-subtle");
+      const reload = makeButton(doc, "重新加载", () => act("reload"), "spt-codex-button-subtle");
       reload.title = "刷新当前 Agent 的模型列表；已有会话也会重新同步对话";
-      const workspace = makeButton(doc, "工作区", () => this._run(body, "workspace"), "spt-codex-button-subtle");
+      const workspace = makeButton(doc, "工作区", () => act("workspace"), "spt-codex-button-subtle");
       workspace.title = "在 Finder 中显示当前论文的 Agent 工作区";
-      const copyLog = makeButton(doc, "复制日志", () => this._run(body, "copy-log"), "spt-codex-button-subtle");
+      const copyLog = makeButton(doc, "复制日志", () => act("copy-log"), "spt-codex-button-subtle");
       copyLog.title = "复制当前实时 turn 的脱敏工具与思考事件日志";
       copyLog.hidden = true;
-      const reset = makeButton(doc, "新建会话", () => this._run(body, "reset"), "spt-codex-danger-button");
+      const reset = makeButton(doc, "新建会话", () => act("reset"), "spt-codex-danger-button");
       reset.title = "归档当前映射并为这篇论文新建会话";
+      let detach = null;
+      if (detachedContext) {
+        const reattach = makeButton(doc, "移回侧栏", () => {
+          if (this.views.get(body) === view && this._viewAttachment(view) === detachedContext.attachmentID &&
+            this.detachedWindows.has(detachedContext.attachmentID)) this.detachedWindows.close(detachedContext.attachmentID);
+        }, "spt-codex-button-subtle");
+        setLocalizedText(reattach, "smart-paper-translator-agents-reattach", "移回侧栏");
+        toolbarActions.append(reattach);
+      }
+      else if (this.detachedWindows) {
+        detach = makeButton(doc, "独立窗口", () => this._detach(view), "spt-codex-button-subtle");
+        setLocalizedText(detach, "smart-paper-translator-agents-detach", "独立窗口");
+        detach.disabled = true;
+        toolbarActions.append(detach);
+      }
       toolbarActions.append(reload, workspace, copyLog, reset);
       toolbar.append(statusGroup, toolbarActions);
       const configuration = doc.createElement("div");
@@ -1897,13 +2127,13 @@
       const screenshot = makeButton(
         doc,
         "截图",
-        () => this._run(body, "screenshot"),
+        () => act("screenshot"),
         "spt-codex-screenshot-button"
       );
       screenshot.title = "在当前 PDF 原页中框选区域，并加入本轮草稿";
-      const stop = makeButton(doc, "停止", () => this._run(body, "cancel"));
+      const stop = makeButton(doc, "停止", () => act("cancel"));
       stop.hidden = true;
-      const send = makeButton(doc, "发送", () => this._run(body, "send"), "spt-codex-primary-button");
+      const send = makeButton(doc, "发送", () => act("send"), "spt-codex-primary-button");
       send.disabled = true;
       actions.append(screenshot, stop, send);
       composer.append(activity, draftContexts, input, actions);
@@ -1912,6 +2142,9 @@
       const view = {
         body,
         root,
+        mainShell: true,
+        detachedContext,
+        lease: successor.lease,
         attachmentID: null,
         agentId: "codex",
         requestSerial: 0,
@@ -1921,18 +2154,18 @@
         elements: {
           agent, status, configuration, notices, messages, activity, activityText, draftContexts,
           input, send, stop, screenshot,
-          reload, workspace, copyLog, reset
+          detach, reload, workspace, copyLog, reset
         },
         cleanups: []
       };
       const keydown = (event) => {
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
           event.preventDefault();
-          this._run(body, "send");
+          act("send");
         }
       };
       const inputChanged = () => {
-        if (!view.attachmentID) return;
+        if (!this._canAct(view)) return;
         this._draftFor(view.attachmentID, true, view.agentId).question = input.value;
         this._syncDraftViews(view.attachmentID, view.agentId);
       };
@@ -1953,7 +2186,7 @@
         });
       }
       const selectionChanged = () => {
-        if (this.views.get(body) === view && view.transcriptDeferred && view.state) {
+        if (this._canAct(view) && view.transcriptDeferred && view.state) {
           this._renderTranscript(view, view.state);
         }
         this._updateBranchButton(view);
@@ -2033,9 +2266,10 @@
       placeholder.className = "spt-codex-screenshot-placeholder";
       placeholder.textContent = "展开后加载截图预览";
       preview.append(placeholder);
+      const current = this._bindingGuard(view);
       let loaded = false;
       const loadImage = () => {
-        if (loaded) return;
+        if (loaded || !current() || preview.isConnected === false) return;
         loaded = true;
         if (!lightboxImage) {
           placeholder.textContent = "本地截图副本不可用";
@@ -2060,13 +2294,14 @@
       registerDeferredImageLoader?.(loadImage);
       preview.addEventListener("click", () => {
         loadImage();
-        if (lightboxImage) this._openImageLightbox(view, lightboxImage);
+        if (lightboxImage && current() && preview.isConnected !== false) this._openImageLightbox(view, lightboxImage);
       });
       const metadata = doc.createElement("div");
       metadata.className = "spt-codex-screenshot-metadata";
       metadata.textContent = screenshotPositionSummary(normalized);
       if (lightboxImage) {
         const enlarge = makeButton(doc, "放大", () => {
+          if (!current() || preview.isConnected === false) return;
           loadImage();
           this._openImageLightbox(view, lightboxImage);
         }, "spt-codex-screenshot-action");
@@ -2096,8 +2331,7 @@
       const attachmentID = view?.attachmentID;
       const agentId = view?.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
-      const serial = view?.requestSerial;
-      const currentView = () => view?.requestSerial === serial && view?.attachmentID === attachmentID && (view?.agentId || "codex") === agentId;
+      const currentView = this._bindingGuard(view);
       const normalized = screenshots.map(PDFScreenshot.normalizeStoredScreenshot).filter(Boolean);
       const groups = new Map();
       for (const screenshot of normalized) {
@@ -2157,7 +2391,7 @@
         }
         let imagesLoaded = false;
         const loadWhenExpanded = () => {
-          if (!details.open || imagesLoaded) return;
+          if (!details.open || imagesLoaded || !currentView() || details.isConnected === false) return;
           imagesLoaded = true;
           for (const loader of loaders) loader();
         };
@@ -2177,8 +2411,10 @@
       container.hidden = !selections.length && !screenshots.length;
       for (const selection of selections) {
         const key = CodexChat.selectionContextKey(selection);
+        const stillCurrent = this._bindingGuard(view);
         this._appendSelectionContextCard(container, selection, {
           onRemove: () => {
+            if (!stillCurrent()) return;
             const current = this._draftFor(view.attachmentID, false, view.agentId);
             if (!current) return;
             current.selections = current.selections.filter(
@@ -2195,6 +2431,12 @@
 
     _updateComposerAvailability(view) {
       if (!view?.elements?.input || !view.elements.send) return;
+      if (view.loading) {
+        view.elements.input.disabled = view.elements.send.disabled = true;
+        if (view.elements.agent) view.elements.agent.disabled = true;
+        if (view.elements.screenshot) view.elements.screenshot.disabled = true;
+        return;
+      }
       const state = view.state;
       const busy = ["connecting", "generating", "cancelling"].includes(state?.status);
       const waiting = state?.status === "waiting-approval";
@@ -2215,14 +2457,17 @@
       }
     }
 
-    refreshAvailability() {
-      for (const view of this.views.values()) this._updateComposerAvailability(view);
+    refreshAvailability({ detachedOnly = false } = {}) {
+      for (const view of this.views.values()) {
+        if (!detachedOnly || view.detachedContext) this._updateComposerAvailability(view);
+      }
     }
 
     async _switchAgent(body, agentId) {
       const view = this.views.get(body);
-      if (!view?.attachmentID || !this.service.setActiveAgent) return;
+      if (!this._canAct(view) || !this.service.setActiveAgent) return;
       const previous = view.agentId;
+      const current = this._bindingGuard(view);
       if (["connecting", "generating", "cancelling", "waiting-approval"].includes(view.state?.status) ||
         view.screenshotPending || this.isScreenshotPending?.(view.attachmentID)) {
         view.elements.agent.value = previous;
@@ -2231,33 +2476,46 @@
       view.elements.agent.disabled = true;
       try {
         await this.service.setActiveAgent(view.attachmentID, agentId);
-        if (this.views.get(body) === view) await this._loadView({ body });
+        // subscribeSelection normally initiated the load before setActiveAgent resolved.
+        if (current()) await this._loadView({ body });
       }
       catch (error) {
-        if (this.views.get(body) === view) {
+        if (current()) {
           view.elements.agent.value = previous;
           view.elements.notices.textContent = error.message;
         }
       }
-      finally { this._updateComposerAvailability(view); }
+      finally { if (current()) this._updateComposerAvailability(view); }
     }
 
     async _loadView({ body, setSectionSummary }) {
-      const view = this.views.get(body);
-      if (!view) return;
+      let view = this.views.get(body);
+      const placeholder = this.placeholders.get(body);
+      if (!view && !placeholder) return;
+      const attachmentID = view?.detachedContext ? this._viewAttachment(view) : resolveReaderAttachmentID(body);
+      const props = { doc: body.ownerDocument, body, setSectionSummary: setSectionSummary || (view || placeholder).setSectionSummary };
+      if (!view?.detachedContext && attachmentID && this.detachedWindows?.has(attachmentID)) {
+        if (placeholder?.attachmentID !== attachmentID) this._showPlaceholder(props, attachmentID);
+        return;
+      }
+      if (placeholder || (view.attachmentID && view.attachmentID !== attachmentID && !view.detachedContext)) {
+        this._renderShell(props);
+        view = this.views.get(body);
+      }
       const serial = ++view.requestSerial;
       for (const cleanup of view.visualizationCleanups || []) cleanup();
       view.visualizationCleanups = [];
       view.setSectionSummary = setSectionSummary || view.setSectionSummary;
-      const attachmentID = resolveReaderAttachmentID(body);
       const current = () => this.views.get(body) === view && view.requestSerial === serial &&
-        resolveReaderAttachmentID(body) === attachmentID;
+        this._viewAttachment(view) === attachmentID && (!view.detachedContext || this.detachedWindows.has(attachmentID));
+      view.loading = true;
+      if (view.elements.detach) view.elements.detach.disabled = true;
       view.elements.input.disabled = true;
       view.elements.send.disabled = true;
       if (view.elements.agent) view.elements.agent.disabled = true;
       if (!attachmentID) {
         view.unsubscribe?.();
-        this.service.release?.(view.agentId, view.attachmentID);
+        this._setLease(view, null, null);
         view.attachmentID = null;
         view.state = null;
         view.elements.notices.textContent = "无法从当前 Reader tab 精确取得 PDF 附件，Agents 对话已禁用。";
@@ -2269,26 +2527,33 @@
         if (!current()) return;
         const service = this._agentService(attachmentID, agentId);
         view.unsubscribe?.();
+        this._setLease(view, agentId, attachmentID);
         if (view.attachmentID !== attachmentID || view.agentId !== agentId) {
-          this.service.release?.(view.agentId, view.attachmentID);
-          this.service.retain?.(agentId, attachmentID);
           view.closeImageLightbox?.();
           view.state = null;
           view.transcriptRendered = false;
         }
         view.attachmentID = attachmentID;
         view.agentId = agentId;
+        let receivedUpdate = false;
         view.unsubscribe = service.subscribe(attachmentID, (state) => {
-          if (current()) this._updateView(view, state);
+          if (current()) {
+            if (view.loading) view.elements.input.value = this._draftFor(attachmentID, false, agentId)?.question || "";
+            receivedUpdate = true;
+            view.loading = false;
+            this._updateView(view, state);
+          }
         });
         if (view.elements.agent) view.elements.agent.value = agentId;
-        const draft = this._draftFor(attachmentID, false, agentId);
-        view.elements.input.value = draft?.question || "";
+        view.elements.input.value = this._draftFor(attachmentID, false, agentId)?.question || "";
         this._renderDraftContexts(view);
         const state = await service.load(attachmentID);
         if (!current()) return;
-        this._restoreScreenshotDrafts(attachmentID, state, agentId);
-        this._updateView(view, state);
+        view.loading = false;
+        view.elements.input.value = this._draftFor(attachmentID, false, agentId)?.question || "";
+        this._restoreScreenshotDrafts(attachmentID, receivedUpdate ? view.state : state, agentId);
+        if (!receivedUpdate) this._updateView(view, state);
+        else { this._renderDraftContexts(view); this._updateComposerAvailability(view); }
         this._focusDraftInput(view);
       }
       catch (error) {
@@ -2296,35 +2561,43 @@
         view.elements.notices.textContent = error.message || "无法加载论文对话";
         view.elements.input.disabled = true;
         view.elements.send.disabled = true;
-        if (view.elements.agent) view.elements.agent.disabled = false;
+        view.loading = true;
+        this._updateComposerAvailability(view);
+        const retry = makeButton(body.ownerDocument, "重试", () => {
+          if (current()) return this._loadView({ body });
+        });
+        view.elements.notices.append(retry);
       }
     }
 
     async _run(body, action) {
       const view = this.views.get(body);
-      if (!view?.attachmentID) return;
+      if (!this._canAct(view)) return;
       const attachmentID = view.attachmentID;
       const agentId = view.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
       const serial = view.requestSerial;
-      const current = () => this.views.get(body) === view && view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const current = () => this._canAct(view) && view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
       const localID = view.state?.record?.session?.localID;
-      const isCurrent = () => current() && resolveReaderAttachmentID(body) === attachmentID && view.state?.record?.session?.localID === localID;
-      let pendingDraft = null;
+      const isCurrent = () => current() && view.state?.record?.session?.localID === localID;
+      let pendingDraft = null, finishSending = null;
       try {
         if (action === "send") {
-          if (view.state?.modelUnavailable) return;
+          if (!view.state || view.state.modelUnavailable || view.state.sourceChanged || view.state.historyReadOnly ||
+            ["connecting", "generating", "cancelling", "waiting-approval"].includes(view.state.status)) return;
           const draft = this._draftFor(attachmentID, true, agentId);
           draft.question = view.elements.input.value;
           const question = draft.question.trim();
-          const screenshots = CodexChat.normalizeStoredScreenshots(draft.screenshots);
+          const screenshots = normalizeDraftScreenshots(draft.screenshots);
           if (!question && !screenshots.length) return;
           pendingDraft = {
             question,
             selections: CodexChat.normalizeSelectionContexts(draft.selections),
             screenshots
           };
-          this.drafts.set(this._draftKey(attachmentID, agentId), {
+          const draftKey = this._draftKey(attachmentID, agentId);
+          finishSending = this._trackSendingScreenshots(draftKey, screenshots);
+          this.drafts.set(draftKey, {
             question: "",
             selections: [],
             screenshots: []
@@ -2332,12 +2605,12 @@
           this._syncDraftViews(attachmentID, agentId);
           await service.send(attachmentID, question, {
             selections: pendingDraft.selections,
-            screenshots: pendingDraft.screenshots
+            screenshots: CodexChat.normalizeStoredScreenshots(pendingDraft.screenshots)
           });
         }
         else if (action === "screenshot") {
           view.screenshotPending = true;
-          view.elements.notices.textContent = "请在左侧 PDF 阅读区拖动框选";
+          view.elements.notices.textContent = "请在对应 PDF 阅读区拖动框选";
           this._updateComposerAvailability(view);
           try {
             const result = await this._requestScreenshot(view);
@@ -2355,6 +2628,7 @@
         else if (action === "workspace") await service.openWorkspace(attachmentID);
         else if (action === "copy-log") {
           const report = await service.getDiagnosticReport(attachmentID);
+          if (!isCurrent()) return;
           await copyTextToClipboard(
             body.ownerDocument,
             JSON.stringify(report, null, 2)
@@ -2377,7 +2651,7 @@
         }
       }
       catch (error) {
-        if (action === "send" && pendingDraft) {
+        if (action === "send" && pendingDraft && !this.stopped) {
           const current = this._draftFor(attachmentID, true, agentId);
           const restored = [];
           const seen = new Set();
@@ -2402,14 +2676,14 @@
         }
         if (current() && (!error.message || view.state?.error !== error.message)) view.elements.notices.textContent = error.message || "操作失败";
       }
+      finally { finishSending?.(); }
     }
 
     _renderConfig(view, state) {
       const attachmentID = view.attachmentID;
       const agentId = view.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
-      const serial = view.requestSerial;
-      const current = () => view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const current = this._bindingGuard(view);
       const doc = view.body.ownerDocument;
       const container = view.elements.configuration;
       container.replaceChildren();
@@ -2429,6 +2703,7 @@
         select.value = state.record.session.config.mode || "agent";
         select.disabled = ["connecting", "generating", "cancelling", "waiting-approval"].includes(state.status);
         select.addEventListener("change", async () => {
+          if (!current() || select.disabled || select.isConnected === false) return;
           const previous = state.record.session.config.mode || "agent";
           select.disabled = true;
           try { await service.setSessionConfig(attachmentID, "mode", select.value); }
@@ -2518,6 +2793,7 @@
         };
         syncPicker();
         select.addEventListener("change", async () => {
+          if (!current() || select.disabled || select.isConnected === false) return;
           const previous = state.record.session.config[recordKey] || option.currentValue || "";
           select.disabled = true;
           syncPicker();
@@ -2525,7 +2801,7 @@
             if (id === "model") {
               const localID = state.record.session.localID;
               const isCurrent = () => current() && this.views.get(view.body) === view &&
-                resolveReaderAttachmentID(view.body) === attachmentID && view.state?.record?.session?.localID === localID;
+                view.state?.record?.session?.localID === localID;
               await service.setSessionConfig(attachmentID, id, select.value, { isCurrent });
             }
             else await service.setSessionConfig(attachmentID, id, select.value);
@@ -2547,8 +2823,7 @@
       const attachmentID = view.attachmentID;
       const agentId = view.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
-      const serial = view.requestSerial;
-      const current = () => view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const current = this._bindingGuard(view);
       const doc = view.body.ownerDocument;
       const container = view.elements.notices;
       container.replaceChildren();
@@ -2566,6 +2841,7 @@
         notice.append(
           text,
           makeButton(doc, "继续使用旧快照", () => {
+            if (!current() || notice.isConnected === false) return;
             service.acknowledgeSourceChange(attachmentID).catch((error) => {
               if (current()) container.textContent = error.message;
             });
@@ -2593,10 +2869,10 @@
       const attachmentID = view.attachmentID;
       const agentId = view.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
-      const serial = view.requestSerial;
-      const current = () => view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const bound = this._bindingGuard(view);
       const doc = view.body.ownerDocument;
       const card = doc.createElement("div");
+      const current = () => bound() && card.isConnected !== false;
       card.className = "spt-codex-interaction";
       const heading = doc.createElement("strong");
       heading.textContent = interaction.type === "permission" ? interaction.title : interaction.message;
@@ -2618,6 +2894,7 @@
         actions.className = "spt-codex-interaction-actions";
         for (const option of interaction.options) {
           actions.append(makeButton(doc, option.name, () => {
+            if (!current()) return;
             service.respondPermission(attachmentID, interaction.id, option.optionId)
               .catch((error) => { if (current()) view.elements.notices.textContent = error.message; });
           }, /reject|deny|cancel|拒绝/iu.test(`${option.kind} ${option.name}`) ? "spt-codex-danger-button" : ""));
@@ -2626,6 +2903,7 @@
       }
       else {
         const form = doc.createElement("form");
+        form.addEventListener("submit", event => event.preventDefault());
         const schema = interaction.requestedSchema || {};
         const inputs = new Map();
         for (const [name, property] of Object.entries(schema.properties || {})) {
@@ -2654,7 +2932,7 @@
         }
         const accept = makeButton(doc, "提交", (event) => {
           event.preventDefault();
-          if (!form.reportValidity()) return;
+          if (!current() || !form.reportValidity()) return;
           const content = {};
           for (const [name, { input, property }] of inputs) {
             let value = property.type === "boolean" ? input.checked : input.value;
@@ -2666,6 +2944,7 @@
         });
         const decline = makeButton(doc, "拒绝", (event) => {
           event.preventDefault();
+          if (!current()) return;
           service.respondElicitation(attachmentID, interaction.id, "decline")
             .catch((error) => { if (current()) view.elements.notices.textContent = error.message; });
         }, "spt-codex-danger-button");
@@ -2680,7 +2959,7 @@
       const agentId = view.agentId || "codex";
       const service = this._agentService(attachmentID, agentId);
       const serial = view.requestSerial;
-      const current = () => view.requestSerial === serial && view.attachmentID === attachmentID && (view.agentId || "codex") === agentId;
+      const current = this._bindingGuard(view);
       const doc = view.body.ownerDocument;
       const container = view.elements.messages;
       const renderedBefore = Boolean(view.transcriptRendered);
@@ -2741,8 +3020,12 @@
             visualizationCurrent: () => current() && this.views.get(view.body) === view &&
               view.state?.record?.session?.localID === state.record.session.localID,
             registerVisualizationCleanup: (cleanup) => view.visualizationCleanups.push(cleanup),
-            loadVisualization: (path) => service.readVisualization(attachmentID, path, state.record.session.localID),
+            loadVisualization: (path) => {
+              if (!current()) throw new Error("对话已切换");
+              return service.readVisualization(attachmentID, path, state.record.session.localID);
+            },
             onFileCitation: ({ path }) => {
+              if (!current() || article.isConnected === false) return;
               service.revealCitation(attachmentID, path).catch((error) => {
                 if (current()) view.elements.notices.textContent = error.message || "无法打开引用文件";
               });
@@ -2829,7 +3112,7 @@
                   onMermaidError: (error) => this.log("Mermaid rendering failed", error),
                   deferImageLoad: true,
                   registerDeferredImageLoader: (loader) => { loadDeferredImage = loader; },
-                  onImagePreview: (image) => this._openImageLightbox(view, image)
+                  onImagePreview: (image) => current() && details.isConnected !== false && this._openImageLightbox(view, image)
                 }
               );
               eventContent.scrollTop = viewport.innerScroll.get(entryKey) || 0;
@@ -2876,6 +3159,7 @@
       if (state.attachmentID && state.attachmentID !== view.attachmentID) return;
       const label = Agents.getProvider(view.agentId || "codex").label;
       view.state = state;
+      if (view.elements.detach) view.elements.detach.disabled = !this._canAct(view);
       const busy = ["connecting", "generating", "cancelling"].includes(state.status);
       const waiting = state.status === "waiting-approval";
       view.elements.status.textContent = {
@@ -2933,7 +3217,9 @@
     }
 
     async shutdown() {
-      for (const body of Array.from(this.views.keys())) this._destroyView(body);
+      this.stopped = true;
+      this.sendingScreenshotIDs.clear();
+      for (const body of [...this.views.keys(), ...this.placeholders.keys()]) this._destroyView(body);
       if (this.paneID) global.Zotero.ItemPaneManager.unregisterSection(this.paneID);
       this.paneID = null;
       this.selectionCleanup?.();

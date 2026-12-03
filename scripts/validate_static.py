@@ -18,7 +18,7 @@ def main() -> None:
     manifest = json.loads((PLUGIN / "manifest.json").read_text(encoding="utf-8"))
     zotero = manifest["applications"]["zotero"]
     assert manifest["manifest_version"] == 2
-    assert manifest["version"] == "0.1.71"
+    assert manifest["version"] == "0.1.72"
     assert zotero["id"] == "smart-paper-translator@zotero.local"
     assert zotero["strict_min_version"] == "9.0"
     assert zotero["strict_max_version"] == "10.0.*"
@@ -26,6 +26,8 @@ def main() -> None:
 
     ElementTree.parse(PLUGIN / "content" / "preferences.xhtml")
     ElementTree.parse(PLUGIN / "content" / "branch-chat.xhtml")
+    detached_document = ElementTree.parse(PLUGIN / "content" / "detached-chat.xhtml")
+    assert detached_document.find(".//{*}script") is None
     ElementTree.parse(PLUGIN / "content" / "fulltext.xhtml")
     for name in ("fulltext-service.js", "fulltext-runtime.js", "fulltext-ui.js", "fulltext-markdown.js", "fulltext-images.js", "fulltext-image-network.js"):
         source = (PLUGIN / "content" / name).read_text(encoding="utf-8")
@@ -75,6 +77,7 @@ def main() -> None:
     assert 'referrerPolicy: "no-referrer"' in image_source
     assert '"content/branch-chat.js"' in bootstrap
     assert '"content/branch-chat-ui.js"' in bootstrap
+    assert '"content/detached-chat-window.js"' in bootstrap
     assert "registerChrome" in bootstrap and "destruct()" in bootstrap
     assert 'ACP_PACKAGE_SPEC: "@agentclientprotocol/codex-acp@1.6.2"' in constants
     assert 'ACP_MODE: "agent"' in constants
@@ -276,6 +279,9 @@ def main() -> None:
         "content/visualize-theme.css",
         "content/codex-chat-ui.js",
         "content/codex-chat.css",
+        "content/detached-chat-window.js",
+        "content/detached-chat.xhtml",
+        "content/detached-chat.css",
         "content/codex.svg",
         "content/vendor/katex/katex.min.js",
         "content/vendor/katex/LICENSE.txt",

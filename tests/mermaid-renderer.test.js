@@ -325,6 +325,39 @@ test("renderer binds one sandbox to a local HTML realm, serializes calls, and ca
   assert.equal(doc.body.children.length, 0, "shutdown must remove the isolated frame");
 });
 
+test("closing a detached window drops its Mermaid frame and rejects in-flight and queued work, not other windows", async () => {
+  const first = makeRuntimeDocument(), second = makeRuntimeDocument();
+  let signalStarted, resolveLate;
+  const started = new Promise(resolve => { signalStarted = resolve; });
+  const renders = [];
+  const renderer = createMermaidRenderer({
+    runtimeURI: "resource://smart-paper-translator/mermaid.min.js",
+    timeoutMs: 0,
+    createSandbox: (win, doc) => ({ window: win, document: doc }),
+    loadSubScript(_uri, sandbox) {
+      sandbox.mermaid = { initialize() {}, render(_id, source) {
+        renders.push(source);
+        if (source !== "first") return { svg: source };
+        signalStarted();
+        return new Promise(resolve => { resolveLate = resolve; });
+      } };
+    },
+    serializeSVG: (_doc, svg) => svg
+  });
+  const inFlight = renderer.render(first, "first");
+  const queued = renderer.render(first, "queued");
+  await started;
+  renderer.releaseWindow(first.defaultView);
+  assert.equal(first.body.children.length, 0);
+  await assert.rejects(inFlight, /窗口已关闭/u);
+  await assert.rejects(queued, /窗口已关闭/u);
+  assert.throws(() => renderer.render(first, "too late"), /窗口已关闭/u);
+  resolveLate({ svg: "stale" });
+  assert.equal(await renderer.render(second, "second"), "second");
+  assert.deepEqual(renders, ["first", "second"]);
+  renderer.shutdown();
+});
+
 test("renderer supports Zotero's bodyless XUL Item Pane document", async () => {
   const runtime = {
     initialize() {},

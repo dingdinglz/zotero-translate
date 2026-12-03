@@ -2,7 +2,7 @@
 
 [English introduction](../README.md) · [中文介绍](../README.zh-CN.md)
 
-本文保留 Smart Paper Translator 0.1.71 本地构建的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
+本文保留 Smart Paper Translator 0.1.72 本地构建的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
 
 Agents 通过 [Agent Client Protocol](https://agentclientprotocol.com/) stdio 连接本机 Codex / Pi / OpenCode，与翻译服务及其 API Key 分开配置。
 
@@ -178,10 +178,18 @@ smart-paper-translator/
 npm run check
 sh scripts/build.sh
 shasum -a 256 -c dist/SHA256SUMS
-unzip -t dist/smart-paper-translator-0.1.71.xpi
+unzip -t dist/smart-paper-translator-0.1.72.xpi
 ```
 
 真实 npx 下载、Codex/Pi/OpenCode 模型用量测试、插件安装和 UI 冒烟测试不属于自动构建；这些操作需要分别明确授权。真实 E2E 应使用合成 PDF，不发送用户论文。
+
+## 0.1.72：独立主对话窗口
+
+从主窗口 PDF 标签页的 Agents 侧栏打开普通可调整大小的窗口，由用户决定放在哪块屏。每个 PDF 附件最多一个独立主对话窗口，多个附件可以并排。窗口固定在打开时精确核对的附件；标签页切换或关闭不重新绑定。隐藏侧栏对话期间，仍可从原文把选区或截图送到该附件和 Agent 的草稿，不自动展开侧栏或抢焦点。截图仍须通过具体 Reader 的附件映射和既有精确版本门控。
+
+独立的是主对话的界面，不是临时分支或新的 ACP 会话。窗口使用原服务、会话、权限与草稿；打开和移回均不归档、不重新加载模型、不默认批准授权，也不发送问题。关闭窗口交还侧栏，不切换标签页或取消正在生成的回答。所属主窗口关闭、插件退出时回收窗口；不保存显示器位置或启动时自动重开。
+
+验证：1003 项 JavaScript 测试通过（无跳过），JS 语法和静态检查通过；合成 Chromium 页面核对 720×800、370×600 布局、草稿输入及移回按钮回调。两次构建一致：`dist/smart-paper-translator-0.1.72.xpi` 共 63 个运行时文件，1,457,915 字节，CRC 与源码逐字节匹配；SHA-256 `5ecd5c5ad19f2a65b54e7478ed3ee2a4e3ce473c754f33ba652c925c0cd71fb3`。未在 Zotero 安装或验证实际跨屏拖动，未运行真实 Agent、下载依赖或调用模型；Python 工作器未变更、未重跑。
 
 ## 0.1.71：在侧栏刷新模型列表
 

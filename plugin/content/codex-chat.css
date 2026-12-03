@@ -18,6 +18,16 @@
   line-height: 1.45;
 }
 
+.spt-codex-detached-placeholder {
+  min-height: 0;
+  gap: 8px;
+  padding: 10px 8px;
+}
+
+.spt-codex-detached-placeholder p {
+  margin: 0;
+}
+
 .spt-codex-chat,
 .spt-codex-chat * {
   box-sizing: border-box;

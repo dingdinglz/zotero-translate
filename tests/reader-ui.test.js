@@ -463,7 +463,7 @@ test("disabled selection translation still offers a local-only Codex draft actio
     },
     async addSelectionToCodex(context) {
       addedContext = context;
-      return { added: true, revealed: true };
+      return { added: true, revealed: false, detached: true };
     },
     stylesheetText: readerStylesheet
   });
@@ -490,6 +490,7 @@ test("disabled selection translation still offers a local-only Codex draft actio
   assert.equal(codexButton.textContent, "添加到 Agents");
   await codexButton.dispatch("click");
   assert.equal(codexButton.textContent, "已添加");
+  assert.equal(container.children[0].children[1].textContent, "已加入此 PDF 的 Agents 草稿");
   assert.deepEqual(addedContext, {
     tabID: "reader-tab-10",
     attachmentID: 10,
