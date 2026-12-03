@@ -339,6 +339,7 @@
       };
       const header = node("header", "spt-branch-header");
       header.append(node("h1", "", words.title), node("h2", "spt-branch-paper-title", context.paper.title || words.untitled));
+      record.renderer._addReplySizeControl(view, header);
       elements.messages = node("div", "spt-codex-messages");
       elements.messages.tabIndex = 0;
       elements.messages.setAttribute("role", "region");

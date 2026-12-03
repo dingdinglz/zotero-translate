@@ -105,7 +105,11 @@ class Node {
     this.attributes = new Map();
     this.textContent = text;
     this.className = "";
-    this.style = {};
+    const properties = new Map();
+    this.style = {
+      setProperty: (name, value) => properties.set(name, value),
+      getPropertyValue: name => properties.get(name) ?? ""
+    };
     this.dataset = {};
     this.open = false;
     this.scrollTop = 0;
@@ -263,6 +267,100 @@ async function mainChatFixture(t) {
   return { source, child, main, detached, state, service, manager, refs, zero, active, ui, charts,
     button, tick, open, callbacks, focus, loads, commands, releases, tabs, branches };
 }
+
+function replySize(view) {
+  const groups = descendants(view.root).filter(node => node.className.split(/\s+/u).includes("spt-reply-size"));
+  assert.equal(groups.length, 1, "one reply size group per live view");
+  assert.equal(groups[0].getAttribute("role"), "group");
+  const buttons = descendants(groups[0]).filter(node => node.localName === "button");
+  assert.equal(buttons.length, 3);
+  const [smaller, reset, larger] = buttons;
+  return { smaller, reset, larger, check(percent) {
+    assert.equal(view.root.style.getPropertyValue("--spt-reply-scale"), String(percent / 100));
+    assert.equal(reset.textContent, `${percent}%`);
+    assert.equal(smaller.disabled, percent === 80);
+    assert.equal(larger.disabled, percent === 200);
+  } };
+}
+
+const clickSize = button => button.dispatchEvent({ type: "click" });
+
+test("reply size steps, limits and reset change presentation without rendering or contacting the Agent", async t => {
+  const f = await mainChatFixture(t);
+  const view = f.ui.views.get(f.main), controls = replySize(view);
+  const { messages, input, stop } = view.elements;
+  const reply = messages.children[1], allow = f.button(view.root, "Allow once");
+  messages.scrollTop = 37;
+  input.value = "Unsent";
+  const render = t.mock.method(f.ui, "_renderTranscript");
+  const lookup = t.mock.method(f.service, "forAgent");
+  const write = t.mock.method(view.root.style, "setProperty");
+  controls.check(100);
+  for (const percent of [90, 80, 80]) { clickSize(controls.smaller); controls.check(percent); }
+  clickSize(controls.reset); controls.check(100);
+  for (let percent = 110; percent <= 200; percent += 10) { clickSize(controls.larger); controls.check(percent); }
+  clickSize(controls.larger); controls.check(200);
+  clickSize(controls.reset); controls.check(100);
+  assert.ok(write.mock.callCount() > 0);
+  assert.ok(write.mock.calls.every(call => call.arguments[0] === "--spt-reply-scale" && typeof call.arguments[1] === "string"));
+  assert.equal(render.mock.callCount(), 0);
+  assert.equal(lookup.mock.callCount(), 0);
+  assert.deepEqual(f.commands, []);
+  assert.deepEqual(f.loads, [[10, "pi"]]);
+  assert.equal(messages.children[1], reply);
+  assert.equal(messages.scrollTop, 37);
+  assert.equal(input.value, "Unsent");
+  assert.ok(allow && f.button(view.root, "Allow once") === allow);
+  assert.equal(stop.disabled, false);
+});
+
+test("reply size synchronizes live views only in the same document and survives recreating its last view", async t => {
+  const ui = new CodexChatUI({ service: {} });
+  t.after(() => ui.shutdown());
+  const here = new Document(), there = new Document();
+  const mount = body => {
+    ui._renderShell({ doc: body.ownerDocument, body });
+    return replySize(ui.views.get(body));
+  };
+  const sibling = here.createElement("section");
+  here.documentElement.append(sibling);
+  const a = mount(here.body), b = mount(sibling), other = mount(there.body);
+  clickSize(a.larger);
+  a.check(110); b.check(110); other.check(100);
+  clickSize(b.larger);
+  a.check(120); b.check(120); other.check(100);
+  ui._destroyView(here.body);
+  clickSize(b.smaller);
+  a.check(120); b.check(110);
+  clickSize(a.reset); b.check(110);
+  ui._destroyView(sibling);
+  const replacement = mount(here.body);
+  replacement.check(110);
+  clickSize(a.larger); clickSize(b.reset);
+  replacement.check(110); other.check(100);
+});
+
+test("detached reply size starts at its owner's value but never writes back on reattach", async t => {
+  const f = await mainChatFixture(t);
+  const owner = replySize(f.ui.views.get(f.main));
+  clickSize(owner.larger); owner.check(110);
+  await f.open();
+  const detached = replySize(f.ui.views.get(f.detached));
+  detached.check(110);
+  const sibling = f.source.createElement("section");
+  sibling.closestValues = { "item-details": { tabID: "tab-b" } };
+  f.source.documentElement.append(sibling);
+  f.ui._renderShell({ doc: f.source, body: sibling });
+  const liveOwner = replySize(f.ui.views.get(sibling));
+  clickSize(detached.larger); detached.check(120); liveOwner.check(110);
+  clickSize(liveOwner.larger); clickSize(liveOwner.larger);
+  liveOwner.check(130); detached.check(120);
+  f.manager.close(10); await f.tick();
+  const restored = replySize(f.ui.views.get(f.main));
+  restored.check(130);
+  clickSize(detached.larger); clickSize(owner.smaller);
+  restored.check(130);
+});
 
 test("detached chat takes over the pending turn and draft; only it can answer, stop or open a branch", async t => {
   const f = await mainChatFixture(t);
@@ -1051,6 +1149,19 @@ test("an incomplete streaming Mermaid fence stays code until it is closed", () =
   assert.equal(renderCalls, 0);
   assert.equal(nodes.some((node) => node.className === "spt-codex-mermaid"), false);
   assert.ok(nodes.some((node) => node.localName === "code" && node.textContent.includes("A --> B")));
+});
+
+test("the reply scale affects only direct Markdown bodies of Agent and assistant messages", () => {
+  const css = fs.readFileSync(path.join(__dirname, "../plugin/content/codex-chat.css"), "utf8");
+  const rules = [...css.replace(/\/\*[\s\S]*?\*\//gu, "").matchAll(/([^{}]+)\{([^{}]*)\}/gu)]
+    .filter(([, , declarations]) => /var\(\s*--spt-reply-scale\b/u.test(declarations));
+  assert.ok(rules.length, "the stylesheet must consume the root's scale");
+  const selectors = new Set();
+  for (const [, group, declarations] of rules) {
+    assert.match(declarations, /font-size\s*:[^;]*var\(\s*--spt-reply-scale\b/u);
+    for (const selector of group.split(",")) selectors.add(selector.trim().replace(/\s*>\s*/gu, " > "));
+  }
+  assert.deepEqual(selectors, new Set([".spt-codex-agent > .spt-codex-markdown", ".spt-codex-assistant > .spt-codex-markdown"]));
 });
 
 test("wide Mermaid images keep readable dimensions and scroll inside the sidebar", () => {

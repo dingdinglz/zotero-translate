@@ -1344,6 +1344,7 @@
       this.drafts = new Map();
       this.sendingScreenshotIDs = new Map();
       this.pendingDraftFocus = new Set();
+      this.replyScaleByWindow = new WeakMap();
       this.windowCleanups = new Map();
       this.selectionCleanup = service?.subscribeSelection?.(({ attachmentID }) => {
         for (const view of this.views.values()) {
@@ -1920,6 +1921,55 @@
       }
     }
 
+    _addReplySizeControl(view, host) {
+      const doc = host.ownerDocument;
+      const win = doc.defaultView;
+      const scales = this.replyScaleByWindow;
+      if (!scales.has(win)) scales.set(win, scales.get(view.detachedContext?.owner) ?? 100);
+      const zh = /^zh/iu.test(doc.documentElement.getAttribute("lang") || global.Zotero?.locale || "zh-CN");
+      const group = doc.createElement("div");
+      group.className = "spt-reply-size";
+      group.setAttribute("role", "group");
+      const label = doc.createElement("span");
+      label.textContent = zh ? "回答字号" : "Reply size";
+      group.setAttribute("aria-label", label.textContent);
+      group.append(label);
+      const button = (text, name, valueFor) => {
+        const node = doc.createElement("button");
+        node.type = "button";
+        node.className = "spt-codex-button";
+        node.textContent = text;
+        node.title = name;
+        node.setAttribute("aria-label", name);
+        const click = () => {
+          if (node.disabled || this.views.get(view.body) !== view) return;
+          const next = Math.max(80, Math.min(200, valueFor(scales.get(win))));
+          scales.set(win, next);
+          for (const other of this.views.values()) {
+            if (other.body.ownerDocument.defaultView === win) other.applyReplyScale?.(next);
+          }
+        };
+        node.addEventListener("click", click);
+        view.cleanups.push(() => node.removeEventListener("click", click));
+        group.append(node);
+        return node;
+      };
+      const smaller = button("−", zh ? "缩小回答字号" : "Decrease reply size", value => value - 10);
+      const resetName = zh ? "恢复默认字号" : "Reset reply size";
+      const reset = button("100%", resetName, () => 100);
+      reset.setAttribute("aria-live", "polite");
+      const larger = button("+", zh ? "放大回答字号" : "Increase reply size", value => value + 10);
+      view.applyReplyScale = percent => {
+        view.root.style.setProperty("--spt-reply-scale", String(percent / 100));
+        reset.textContent = `${percent}%`;
+        reset.setAttribute("aria-label", `${label.textContent} ${percent}%, ${resetName}`);
+        smaller.disabled = percent <= 80;
+        larger.disabled = percent >= 200;
+      };
+      view.applyReplyScale(scales.get(win));
+      host.append(group);
+    }
+
     _showPlaceholder({ doc, body, setSectionSummary }, attachmentID) {
       const holder = { body, attachmentID, setSectionSummary };
       this._destroyView(body, holder);
@@ -2158,6 +2208,7 @@
         },
         cleanups: []
       };
+      this._addReplySizeControl(view, statusGroup);
       const keydown = (event) => {
         if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
           event.preventDefault();

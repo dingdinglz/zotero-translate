@@ -2,7 +2,7 @@
 
 [English introduction](../README.md) · [中文介绍](../README.zh-CN.md)
 
-本文保留 Smart Paper Translator 0.1.72 本地构建的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
+本文保留 Smart Paper Translator 0.1.73 本地构建的详细功能、配置、数据边界与开发说明。文末的验证结果是对应版本的历史记录。
 
 Agents 通过 [Agent Client Protocol](https://agentclientprotocol.com/) stdio 连接本机 Codex / Pi / OpenCode，与翻译服务及其 API Key 分开配置。
 
@@ -178,10 +178,16 @@ smart-paper-translator/
 npm run check
 sh scripts/build.sh
 shasum -a 256 -c dist/SHA256SUMS
-unzip -t dist/smart-paper-translator-0.1.72.xpi
+unzip -t dist/smart-paper-translator-0.1.73.xpi
 ```
 
 真实 npx 下载、Codex/Pi/OpenCode 模型用量测试、插件安装和 UI 冒烟测试不属于自动构建；这些操作需要分别明确授权。真实 E2E 应使用合成 PDF，不发送用户论文。
+
+## 0.1.73：回答字号
+
+三种对话视图均可用 − / + 调整回答正文，点百分比恢复默认。范围 80%–200%，每步 10 个百分点。独立窗口从侧栏继承初值，不反向改变主屏；分支用自己的临时值。实现与隔离规则见[展示规范](agents-presentation/SPEC.md)。
+
+验证：通过 1008 项 JavaScript 测试（无跳过）和静态检查。合成 Chromium 中回答从 15.36px 增至 30.72px 时，问题与输入框字号不变；检查 340px 宽窗的上限、下限和复位。两次构建一致，63 个归档文件通过 CRC 与源码比对。XPI SHA-256：`7871d9818700ab676dbe9b4174c7d081766b781daadc4f1da44dbbf11ecb218e`。未操作真机 Zotero 或调用真实 Agent，未重跑未改动的 Python 工作器测试。
 
 ## 0.1.72：独立主对话窗口
 

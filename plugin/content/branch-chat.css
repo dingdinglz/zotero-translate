@@ -37,6 +37,13 @@ html,
   min-width: 0;
 }
 
+.spt-branch-header .spt-reply-size {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.spt-branch-header .spt-branch-paper-title { grid-column: 1 / -1; }
+
 .spt-branch-header h1 {
   font-size: 1.2em;
 }

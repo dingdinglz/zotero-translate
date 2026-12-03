@@ -34,6 +34,8 @@ Choose **Open in separate window** in the PDF's Agents sidebar, then drag the ch
 
 The window stays with its PDF even if you switch or close the reader tab. You can open a window for another PDF, or use **Show chat window** in the sidebar to find an existing one. Closing the chat window or choosing **Return to sidebar** doesn't stop the reply or switch tabs. Closing the owning Zotero main window closes its chat windows.
 
+Use **Reply size** above the conversation to enlarge or reduce the agent’s answer text (80%–200%). Click the percentage to reset. A detached window starts at the sidebar’s size; adjusting it afterward won’t change the sidebar. Temporary branches have their own controls. Sizes are not saved across restarts.
+
 ### Pick up where you left off
 
 Each PDF keeps its own conversation. Codex, Pi and OpenCode have separate histories, drafts, and model settings, and the sidebar remembers which agent you last used for that paper. Switching agents opens that agent's history without refreshing models. After initial setup, use **Reload** to pick up newly configured models before sending your first message. **New conversation** also refreshes the selected agent's list before archiving anything. A failed refresh leaves the old conversation and drafts intact; retry without preparing the adapter again. If the selected model is gone, choose another before sending. Only the model catalog is shared across papers, not your selections.
@@ -65,7 +67,7 @@ An interactive chart from the conversation, shown beside the passage it explains
 
 ## Get started
 
-The current local build is **0.1.72**, targeting **macOS with Zotero 10.0.4** and retaining Zotero 9 support. The plugin declares compatibility with Zotero 9.0–10.0.x. The Agents sidebar works in PDF tabs in Zotero's main window; standalone reader windows are not supported.
+The current local build is **0.1.73**, targeting **macOS with Zotero 10.0.4** and retaining Zotero 9 support. The plugin declares compatibility with Zotero 9.0–10.0.x. The Agents sidebar works in PDF tabs in Zotero's main window; standalone reader windows are not supported.
 
 PDF screenshots are enabled on the individually verified **9.0.6 and 10.0.4** versions. Use the original PDF view for screenshots; Zotero 10's reflowed Reading Mode is not supported for capture. Other patch versions keep screenshots disabled until their private PDF.js bridge has been checked.
 
@@ -77,7 +79,7 @@ Version 0.1.40 adds Windows drive/UNC path handling for shared runtime discovery
 2. Open Zotero's plugin manager, choose the option to install from a file, and select the downloaded XPI.
 3. Open a PDF in the main Zotero window. Find **Agents** in the right sidebar.
 
-Updates are installed manually from a newer XPI. The local 0.1.72 build is [`dist/smart-paper-translator-0.1.72.xpi`](dist/smart-paper-translator-0.1.72.xpi). Chinese PDFs now default to local sans-serif fonts (PingFang on macOS, Microsoft YaHei on Windows), 12pt body text and 1.75 line spacing, with explicit heading sizes. Under **Settings → Smart Paper Translator → 论文全文翻译 → 中文 PDF 字体**, choose serif or a custom installed font family (for example, `PingFang SC` or `思源黑体`). No fonts are downloaded; an empty/missing custom font falls back to the default stack. Code and equations retain dedicated fonts. Changes affect the next PDF only—not Markdown, model configuration or translation checkpoints. For a completed task, use **更多操作 → 重新生成中文 PDF** to generate a new attachment from the saved translation without translating again or deleting the old attachment.
+Updates are installed manually from a newer XPI. The local 0.1.73 build is [`dist/smart-paper-translator-0.1.73.xpi`](dist/smart-paper-translator-0.1.73.xpi). Chinese PDFs now default to local sans-serif fonts (PingFang on macOS, Microsoft YaHei on Windows), 12pt body text and 1.75 line spacing, with explicit heading sizes. Under **Settings → Smart Paper Translator → 论文全文翻译 → 中文 PDF 字体**, choose serif or a custom installed font family (for example, `PingFang SC` or `思源黑体`). No fonts are downloaded; an empty/missing custom font falls back to the default stack. Code and equations retain dedicated fonts. Changes affect the next PDF only—not Markdown, model configuration or translation checkpoints. For a completed task, use **更多操作 → 重新生成中文 PDF** to generate a new attachment from the saved translation without translating again or deleting the old attachment.
 
 The previously added Markdown issues list shows source excerpts, reasons and full-document line numbers. With a verified unified-document mapping, “Locate and edit” opens the corresponding source block; saving rechecks the list. It shows the first issue per block, paginates up to 200 issues and discloses the limit; fix these and recheck for more. Checks do not rewrite content, upload files or call models. Legacy documents without reliable page mappings are clearly marked rather than given guessed locations. Python dependency checks now accept numeric release versions with three or more components, including PyMuPDF `1.27.2.3`, while retaining PyMuPDF `>=1.24.4,<2`, requests `>=2.31,<3`, and the local PDF capability check. Dependency errors distinguish missing imports, unrecognized versions, old/unsupported versions and failed PDF capabilities; this does not certify every accepted release. Side-by-side native radio controls replace the PDF-mode dropdown to avoid the reported overlapping options. Switching preserves the current page; refusing to discard unsaved edits restores the previous choice. The full-paper window now has stage-specific primary actions, adjustable columns, a single-pane layout for narrow windows, direct page navigation and a separate recovery view. Original text remains readable during model translation; preview image downloads wait, while editing and configuration stay locked. Failed passages have short source excerpts and original-page navigation only when the unified document provides an exact mapping. The right pane always shows recognized source text, not the Chinese translation.
 
@@ -163,7 +165,7 @@ Read [AGENTS.md](AGENTS.md) before changing plugin code. Runtime files live in `
 npm run check
 sh scripts/build.sh
 shasum -a 256 -c dist/SHA256SUMS
-unzip -t dist/smart-paper-translator-0.1.72.xpi
+unzip -t dist/smart-paper-translator-0.1.73.xpi
 ```
 
 Build output goes to `dist/`. Automated tests and static archive checks are the default delivery checks; native Zotero parsing and UI testing run only when separately requested. The [technical reference (Chinese)](docs/technical-reference.zh-CN.md) covers adapter behavior, storage, rendering limits, and historical validation results.

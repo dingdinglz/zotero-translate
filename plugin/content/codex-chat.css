@@ -71,6 +71,26 @@
   gap: 7px;
 }
 
+.spt-reply-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+}
+
+.spt-reply-size > span {
+  margin-inline-end: 4px;
+  font-size: 0.86em;
+}
+
+.spt-reply-size > button {
+  min-width: 26px;
+  padding-inline: 5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.spt-codex-status-group > .spt-reply-size { margin-inline-start: auto; }
+
 .spt-codex-status-dot {
   flex: 0 0 auto;
   width: 8px;
@@ -366,6 +386,11 @@
   min-width: 0;
   font-size: 0.96em;
   line-height: 1.58;
+}
+
+.spt-codex-agent > .spt-codex-markdown,
+.spt-codex-assistant > .spt-codex-markdown {
+  font-size: calc(0.96em * var(--spt-reply-scale, 1));
 }
 
 .spt-codex-markdown > :first-child {

@@ -61,7 +61,11 @@ class Node extends Events {
     this.attributes = new Map();
     this._text = text;
     this.className = "";
-    this.style = {};
+    const properties = new Map();
+    this.style = {
+      setProperty: (name, value) => properties.set(name, value),
+      getPropertyValue: name => properties.get(name) ?? ""
+    };
     this.dataset = {};
     this.value = "";
     this.hidden = false;
@@ -268,10 +272,16 @@ for (const agentId of ["codex", "pi", "opencode"]) {
     for (const value of [expected.selectionText, expected.config.model, expected.answerText, expected.questionText]) {
       assert.equal(view.root.textContent.includes(value), false);
     }
-    assert.deepEqual(byClass(view.root, "spt-branch-header").children.map(node => node.localName), ["h1", "h2"]);
+    const header = byClass(view.root, "spt-branch-header");
+    const group = byClass(header, "spt-reply-size");
+    assert.ok(group, "reply size controls belong in the header");
+    assert.equal(group.getAttribute("role"), "group");
+    assert.equal(descendants(group).filter(node => node.localName === "button").length, 3);
+    assert.deepEqual(header.children.slice(0, 2).map(node => node.localName), ["h1", "h2"]);
+    assert.deepEqual(header.children.slice(2), [group]);
     assert.equal(view.root.children[1], view.elements.messages, "conversation immediately follows the title");
     assert.equal(descendants(view.root).some(node => ["script", "img", "select"].includes(node.localName)), false);
-    assert.deepEqual(descendants(view.root).filter(node => node.localName === "button").map(node => node.textContent),
+    assert.deepEqual(descendants(view.root).filter(node => node.localName === "button" && !group.contains(node)).map(node => node.textContent),
       ["Explain this passage", "Stop", "Send"]);
     assert.doesNotMatch(view.root.textContent, /not a sandbox|may retain records|Only sending starts/u);
     assert.equal(h.openCalls[0].url, WINDOW_URI);
@@ -280,6 +290,45 @@ for (const agentId of ["codex", "pi", "opencode"]) {
     assert.equal(h.children[0].document.activeElement, view.elements.input);
   });
 }
+
+test("branch reply size is local, leaves the conversation and service untouched, and expires on close", async t => {
+  const h = harness(t), otherOwner = new Window();
+  assert.equal(await h.open(), true);
+  const { view, renderer } = h.record(), service = h.services[0];
+  service.answer("Selected answer", "generating");
+  view.elements.input.value = "Branch draft";
+  const reply = view.elements.messages.firstElementChild;
+  const serviceCalls = clone(service.calls);
+  const render = t.mock.method(renderer, "_renderTranscript");
+  const buttons = v => descendants(byClass(v.root, "spt-reply-size")).filter(node => node.localName === "button");
+  const [decrease, reset, increase] = buttons(view);
+  const click = button => button.dispatchEvent({ type: "click" });
+  const check = (v, percent) => {
+    assert.equal(v.root.style.getPropertyValue("--spt-reply-scale"), String(percent / 100));
+    assert.equal(buttons(v)[1].textContent, `${percent}%`);
+  };
+  check(view, 100);
+  click(decrease); check(view, 90);
+  click(reset); check(view, 100);
+  click(increase); check(view, 110);
+  assert.equal(await h.open(context("pi"), otherOwner), true);
+  const other = h.record(otherOwner).view;
+  check(other, 100);
+  click(buttons(other)[0]); check(other, 90); check(view, 110);
+  assert.deepEqual(service.calls, serviceCalls);
+  assert.equal(render.mock.callCount(), 0);
+  assert.equal(view.elements.messages.firstElementChild, reply);
+  assert.equal(view.elements.input.value, "Branch draft");
+  assert.equal(view.elements.stop.hidden, false);
+  await h.ui.closeForWindow(h.owner);
+  assert.equal(await h.open(), true);
+  const replacement = h.record().view;
+  check(replacement, 100);
+  const oldScale = view.root.style.getPropertyValue("--spt-reply-scale");
+  click(increase);
+  assert.equal(view.root.style.getPropertyValue("--spt-reply-scale"), oldScale);
+  check(replacement, 100); check(other, 90);
+});
 
 test("branch shares GPT progress and non-GPT live/collapsed thought rendering", async t => {
   const h = harness(t);
